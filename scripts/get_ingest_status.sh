@@ -72,9 +72,37 @@ if [ "$useCLI" = true ]; then
     | jq -r --arg ds "$dataset_folder" '.[] | select(.inboxPath | contains($ds)) | .fileStatus' \
     | sort | uniq -c
 else
-  # Using direct API call
-  curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" \
-       -X GET "$API_HOST/users/$user/files?path_prefix=$dataset_folder" \
-    | jq -r '.[] | .fileStatus' \
-    | sort | uniq -c
+  # Using direct API call. The endpoint is paginated (default 1000 rows per
+  # page, max 10000); the next page's cursor comes in the X-Next-Cursor header
+  # and there are no more pages when that header is absent.
+  page_limit=10000
+  urienc() { jq -rn --arg v "$1" '$v|@uri'; }
+  base_url="$API_HOST/users/$(urienc "$user")/files?path_prefix=$(urienc "$dataset_folder")&limit=$page_limit"
+
+  tmpdir=$(mktemp -d)
+  trap 'rm -rf "$tmpdir"' EXIT
+  : > "$tmpdir/statuses"
+
+  cursor=""
+  page=0
+  while :; do
+    page=$((page + 1))
+    url="$base_url"
+    if [ -n "$cursor" ]; then
+      url="$url&cursor=$(urienc "$cursor")"
+    fi
+    http_code=$(curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" \
+                     -D "$tmpdir/headers" -o "$tmpdir/body" \
+                     -w '%{http_code}' -X GET "$url")
+    if [ "$http_code" != "200" ]; then
+      echo "Error: API returned HTTP $http_code on page $page: $(cat "$tmpdir/body")" >&2
+      exit 1
+    fi
+    jq -r '.[] | .fileStatus' "$tmpdir/body" >> "$tmpdir/statuses"
+    cursor=$(awk 'tolower($1) == "x-next-cursor:" { sub(/\r$/, "", $2); print $2 }' "$tmpdir/headers")
+    [ -n "$cursor" ] || break
+  done
+
+  echo "Fetched $(wc -l < "$tmpdir/statuses" | tr -d ' ') files in $page page(s)" >&2
+  sort "$tmpdir/statuses" | uniq -c
 fi
