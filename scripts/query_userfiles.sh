@@ -12,7 +12,7 @@ Options:
 """
 
 DB_APP_NAME=svc/postgres-cluster-ro
-method="new_improved4"
+method="pr2665_2"
 
 if [ "$#" -lt 1 ]; then
     echo "$usage"
