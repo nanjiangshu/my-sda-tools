@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# Check whether BigPicture datasets are completely ingested, given a dataset
+# folder (DATASET_xxx) or a dataset accession ID. The other two values (the
+# folder or accession, and the submission user) are looked up in the database.
+#
+# A dataset is COMPLETE when
+#   1. every file listed in METADATA/image.xml (as archived) is in sda.files
+#      and mapped to the dataset accession,
+#   2. every METADATA/*.xml file submitted for the folder is mapped to the
+#      dataset accession,
+#   3. for clinical datasets: every LANDING_PAGE file (landing_page.xml and the
+#      THUMBNAILS) is in s3://public-metadata/datasets/<accession>/LANDING_PAGE/
+#      and none is left in the inbox. This is where sda-bpctl's landingpage
+#      step moves them (the .c4gh extension is dropped).
+#
+# A dataset is clinical when the folder name is not of the form
+# DATASET_<7 hex digits>, or when it has LANDING_PAGE files.
+#
+# Requirements: kubectl access to the target cluster, s3cmd configs in ~/.sda,
+# and a vault login (to decrypt image.xml, via retrieve_c4ghfile_using_fileid.sh).
+
+set -uo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+target="bp-prod"
+outdir="check_complete"
+listfile=""
+reuse=false
+inbox_buckets="inbox inbox-2024-01"
+S3CMD_CONFIG_INBOX="${S3CMD_CONFIG_INBOX:-$HOME/.sda/s3cmd-bp-master-inbox.conf}"
+S3CMD_CONFIG_METADATA="${S3CMD_CONFIG_METADATA:-$HOME/.sda/s3cmd-bp-master-metadata.conf}"
+METADATA_BUCKET="public-metadata"
+
+usage="Usage: $0 [OPTIONS] <DATASET_FOLDER|DATASET_ACCESSION> [...]
+
+Options:
+  -l <file>              read dataset folders / accessions from a file, one per line
+                         ('#' comments and empty lines are ignored)
+  -o <dir>               output directory (default: $outdir)
+  -target <target>       bp-prod (default) or bp-staging
+  -inbox-buckets <list>  inbox buckets to search for left-over landing pages
+                         (default: \"$inbox_buckets\")
+  -reuse                 reuse an image.xml already downloaded into the output
+                         directory instead of fetching it from the archive again
+  -h, --help             show this help
+
+An argument starting with DATASET_ is a dataset folder, anything else a dataset
+accession ID. Per-dataset details are written to <outdir>/<folder>/ and a
+summary of all datasets to <outdir>/summary.tsv.
+
+Exit code: 0 if every dataset is COMPLETE, 1 otherwise.
+"
+
+inputs=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -l) listfile="$2"; shift 2 ;;
+        -o) outdir="$2"; shift 2 ;;
+        -target) target="$2"; shift 2 ;;
+        -inbox-buckets) inbox_buckets="$2"; shift 2 ;;
+        -reuse) reuse=true; shift ;;
+        -h|--help) echo "$usage"; exit 0 ;;
+        -*) echo "Unknown option: $1" >&2; echo "$usage" >&2; exit 1 ;;
+        *) inputs+=("$1"); shift ;;
+    esac
+done
+
+if [[ -n "$listfile" ]]; then
+    if [[ ! -f "$listfile" ]]; then
+        echo "Error: list file $listfile not found" >&2
+        exit 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="$(echo "$line" | awk '{$1=$1; print}')"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        inputs+=("$line")
+    done < "$listfile"
+fi
+
+if [[ ${#inputs[@]} -eq 0 ]]; then
+    echo "$usage" >&2
+    exit 1
+fi
+
+# drop duplicates, keeping the order (a folder can be listed once per inbox bucket)
+deduped=()
+for input in "${inputs[@]}"; do
+    dup=false
+    for seen in ${deduped[@]+"${deduped[@]}"}; do
+        [[ "$seen" == "$input" ]] && dup=true && break
+    done
+    [[ "$dup" == false ]] && deduped+=("$input")
+done
+inputs=("${deduped[@]}")
+
+case $target in
+    bp-prod)    namespace="sda-prod";    service="svc/postgres-cluster-ro" ;;
+    bp-staging) namespace="sda-staging"; service="svc/cnpg-sda-staging-ro" ;;
+    *) echo "Unknown target: $target" >&2; exit 1 ;;
+esac
+
+for conf in "$S3CMD_CONFIG_INBOX" "$S3CMD_CONFIG_METADATA"; do
+    if [[ ! -f "$conf" ]]; then
+        echo "Error: s3cmd config $conf not found" >&2
+        exit 1
+    fi
+done
+
+if [[ -t 1 ]]; then
+    RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; NC=$'\e[0m'
+else
+    RED=""; GREEN=""; YELLOW=""; NC=""
+fi
+
+mkdir -p "$outdir"
+
+# Run a read-only SQL query given on stdin. Extra arguments are passed to psql,
+# e.g. -v folder=X, so values are quoted by psql (:'folder') and not by us.
+run_sql() {
+    kubectl -n "$namespace" exec -i "$service" -c postgres -- \
+        psql -X -q -tA -v ON_ERROR_STOP=1 -U postgres -d sda "$@"
+}
+
+# All files of a dataset folder with their mapping:
+# id|submission_user|submission_file_path|stable_id|last_event|mapped accessions (comma separated)
+query_folder_files() {
+    local folder="$1"
+    run_sql -v folder="$folder/" <<'SQL'
+-- q:folder_files
+SELECT f.id, f.submission_user, f.submission_file_path,
+       COALESCE(f.stable_id, ''), COALESCE(f.last_event, ''),
+       COALESCE(string_agg(d.stable_id, ',' ORDER BY d.stable_id), '')
+FROM sda.files f
+    LEFT JOIN sda.file_dataset fd ON fd.file_id = f.id
+    LEFT JOIN sda.datasets d ON d.id = fd.dataset_id
+WHERE f.submission_file_path COLLATE "C" >= :'folder'
+  AND f.submission_file_path COLLATE "C" < :'folder' || chr(1114111)
+GROUP BY f.id
+ORDER BY f.submission_file_path, f.created_at;
+SQL
+}
+
+# Dataset folders (first path component) of the files mapped to an accession
+query_folders_of_accession() {
+    local accession="$1"
+    run_sql -v accession="$accession" <<'SQL'
+-- q:folders_of_accession
+SELECT DISTINCT split_part(f.submission_file_path, '/', 1)
+FROM sda.datasets d
+    JOIN sda.file_dataset fd ON fd.dataset_id = d.id
+    JOIN sda.files f ON f.id = fd.file_id
+WHERE d.stable_id = :'accession';
+SQL
+}
+
+summary_file="$outdir/summary.tsv"
+printf 'input\tfolder\taccession\tuser\ttype\tn_expected\tn_mapped\tn_missing_in_db\tn_not_mapped\tn_landing_page\tn_landing_page_moved\tn_landing_page_left_in_inbox\tverdict\tnote\n' > "$summary_file"
+
+write_summary() {
+    # input folder accession user type n_expected n_mapped n_missing n_not_mapped lp lp_moved lp_left verdict note
+    local IFS=$'\t'
+    echo "$*" >> "$summary_file"
+}
+
+# Check one (folder, accession) pair. Arguments: input folder accession(optional)
+check_folder() {
+    local input="$1" folder="$2" accession="${3:-}"
+    local dir="$outdir/$folder"
+    mkdir -p "$dir"
+    local db="$dir/db_files.txt"
+
+    echo "== $folder (input: $input)"
+
+    if ! query_folder_files "$folder" > "$db" 2> "$dir/db_error.txt"; then
+        echo "${RED}  Error: database query failed: $(head -3 "$dir/db_error.txt")${NC}"
+        write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
+        return
+    fi
+    if [[ ! -s "$db" ]]; then
+        echo "${RED}  No files found in the database for $folder${NC}"
+        write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "NOT_FOUND" "no files in database"
+        return
+    fi
+
+    # accessions the folder's files are mapped to
+    local accessions
+    accessions=$(awk -F'|' '$6 != "" { n = split($6, a, ","); for (i = 1; i <= n; i++) print a[i] }' "$db" | sort -u)
+    if [[ -z "$accession" ]]; then
+        local n_acc
+        n_acc=$(printf '%s' "$accessions" | grep -c . || true)
+        if [[ "$n_acc" -eq 0 ]]; then
+            local users
+            users=$(awk -F'|' '{print $2}' "$db" | sort -u | paste -sd, -)
+            echo "${RED}  No file of $folder is mapped to any dataset (users: $users)${NC}"
+            write_summary "$input" "$folder" "" "$users" "" "" "0" "" "" "" "" "" "NOT_MAPPED" "no file mapped to a dataset"
+            return
+        elif [[ "$n_acc" -gt 1 ]]; then
+            echo "${YELLOW}  Files of $folder are mapped to several datasets: $(echo $accessions); checking each${NC}"
+            local a
+            for a in $accessions; do
+                check_folder "$input" "$folder" "$a"
+            done
+            return
+        fi
+        accession="$accessions"
+    elif ! grep -qxF "$accession" <<< "$accessions"; then
+        echo "${YELLOW}  Warning: no file of $folder is mapped to $accession (mapped to: $(echo $accessions))${NC}"
+    fi
+
+    # The submission user is the owner of the files mapped to this accession
+    # (a folder can have been uploaded by several users or to several buckets).
+    local user
+    user=$(awk -F'|' -v acc="$accession" 'index("," $6 ",", "," acc ",") > 0 {print $2}' "$db" | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')
+    if [[ -z "$user" ]]; then
+        user=$(awk -F'|' '{print $2}' "$db" | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')
+    fi
+    local other_users
+    other_users=$(awk -F'|' -v u="$user" '$2 != u {print $2}' "$db" | sort -u | paste -sd, -)
+
+    local type="non-clinical"
+    if [[ ! "$folder" =~ ^DATASET_[0-9A-F]{7}$ ]] || awk -F'|' -v u="$user" '$2 == u && $3 ~ /\/LANDING_PAGE\//' "$db" | grep -q .; then
+        type="clinical"
+    fi
+
+    echo "  accession: $accession"
+    echo "  user:      $user"
+    echo "  type:      $type"
+    [[ -n "$other_users" ]] && echo "${YELLOW}  note: the folder also has files from other users: $other_users (ignored)${NC}"
+
+    # rows of this user only, keyed by the path relative to the folder
+    awk -F'|' -v u="$user" -v OFS='|' -v f="$folder/" '$2 == u { rel = substr($3, length(f) + 1); print rel, $1, $4, $5, $6 }' "$db" > "$dir/user_files.txt"
+
+    # --- image.xml ---
+    local xml="$dir/image.xml"
+    if [[ "$reuse" != true || ! -s "$xml" ]]; then
+        local xml_id
+        # prefer the image.xml mapped to the accession, else the latest one
+        xml_id=$(awk -F'|' -v acc="$accession" '$1 == "METADATA/image.xml.c4gh" && index("," $5 ",", "," acc ",") > 0 {print $2}' "$dir/user_files.txt" | tail -1)
+        [[ -z "$xml_id" ]] && xml_id=$(awk -F'|' '$1 == "METADATA/image.xml.c4gh" {print $2}' "$dir/user_files.txt" | tail -1)
+        if [[ -z "$xml_id" ]]; then
+            echo "${RED}  METADATA/image.xml is not in the database${NC}"
+            write_summary "$input" "$folder" "$accession" "$user" "$type" "" "" "" "" "" "" "" "INCOMPLETE" "image.xml not in database"
+            return
+        fi
+        echo "  fetching image.xml ($xml_id) from the archive"
+        rm -rf "$dir/archive"
+        if ! bash "$SCRIPT_DIR/retrieve_c4ghfile_using_fileid.sh" -outdir "$dir/archive" "$xml_id" > "$dir/retrieve_image_xml.log" 2>&1 \
+            || [[ ! -s "$dir/archive/$xml_id" ]]; then
+            echo "${RED}  Error: could not fetch or decrypt image.xml, see $dir/retrieve_image_xml.log${NC}"
+            write_summary "$input" "$folder" "$accession" "$user" "$type" "" "" "" "" "" "" "" "ERROR" "could not fetch image.xml"
+            return
+        fi
+        mv "$dir/archive/$xml_id" "$xml"
+        rm -rf "$dir/archive"
+    else
+        echo "  reusing $xml"
+    fi
+
+    # --- expected files: image.xml FILE entries + METADATA xml files ---
+    # image.xml paths are relative to the folder and without .c4gh
+    grep -o '<FILE[[:space:]][^>]*filename="[^"]*"' "$xml" \
+        | sed -E 's/.*filename="([^"]*)".*/\1/' \
+        | awk -v f="$folder/" '{ if (index($0, f) == 1) $0 = substr($0, length(f) + 1); if ($0 !~ /\.c4gh$/) $0 = $0 ".c4gh"; print }' \
+        | sort -u > "$dir/expected_image_files.txt"
+    awk -F'|' '$1 ~ /^METADATA\/[^\/]*\.xml\.c4gh$/ {print $1}' "$dir/user_files.txt" | sort -u > "$dir/expected_xml_files.txt"
+    sort -u "$dir/expected_image_files.txt" "$dir/expected_xml_files.txt" > "$dir/expected_files.txt"
+
+    if [[ ! -s "$dir/expected_image_files.txt" ]]; then
+        echo "${RED}  image.xml has no FILE entries${NC}"
+    fi
+
+    # status of each expected path: mapped if any row with that path is mapped to the accession
+    awk -F'|' -v acc="$accession" -v OFS='|' '
+        NR == FNR {
+            seen[$1] = 1
+            if (index("," $5 ",", "," acc ",") > 0) mapped[$1] = 1
+            else if (!($1 in info)) info[$1] = "stable_id=" ($3 == "" ? "-" : $3) " last_event=" ($4 == "" ? "-" : $4) " mapped_to=" ($5 == "" ? "-" : $5)
+            next
+        }
+        { if ($1 in mapped) print "MAPPED", $1; else if ($1 in seen) print "NOT_MAPPED", $1, info[$1]; else print "MISSING_IN_DB", $1 }
+    ' "$dir/user_files.txt" "$dir/expected_files.txt" > "$dir/expected_status.txt"
+
+    grep '^NOT_MAPPED|' "$dir/expected_status.txt" | cut -d'|' -f2- > "$dir/not_mapped.txt" || true
+    grep '^MISSING_IN_DB|' "$dir/expected_status.txt" | cut -d'|' -f2- > "$dir/missing_in_db.txt" || true
+
+    local n_expected n_xml n_mapped n_missing n_not_mapped
+    n_expected=$(wc -l < "$dir/expected_files.txt" | tr -d ' ')
+    n_xml=$(wc -l < "$dir/expected_xml_files.txt" | tr -d ' ')
+    n_mapped=$(grep -c '^MAPPED|' "$dir/expected_status.txt" || true)
+    n_missing=$(wc -l < "$dir/missing_in_db.txt" | tr -d ' ')
+    n_not_mapped=$(wc -l < "$dir/not_mapped.txt" | tr -d ' ')
+
+    # files mapped to the accession that are not expected (info only)
+    awk -F'|' -v acc="$accession" 'index("," $5 ",", "," acc ",") > 0 {print $1}' "$dir/user_files.txt" | sort -u \
+        | comm -23 - "$dir/expected_files.txt" > "$dir/mapped_not_expected.txt"
+
+    echo "  expected files:  $n_expected ($(wc -l < "$dir/expected_image_files.txt" | tr -d ' ') from image.xml, $n_xml metadata xml)"
+    echo "  mapped:          $n_mapped"
+    report_list "missing in db" "$n_missing" "$dir/missing_in_db.txt"
+    report_list "not mapped" "$n_not_mapped" "$dir/not_mapped.txt"
+    if [[ -s "$dir/mapped_not_expected.txt" ]]; then
+        echo "${YELLOW}  note: $(wc -l < "$dir/mapped_not_expected.txt" | tr -d ' ') mapped file(s) are not in image.xml, see $dir/mapped_not_expected.txt${NC}"
+    fi
+
+    # --- landing pages (clinical) ---
+    local n_lp="" n_lp_moved="" n_lp_left="" lp_ok=true lp_note=""
+    if [[ "$type" == "clinical" ]]; then
+        # expected keys relative to datasets/<accession>/
+        awk -F'|' '$1 ~ /^LANDING_PAGE\// { sub(/\.c4gh$/, "", $1); print $1 }' "$dir/user_files.txt" | sort -u > "$dir/landing_page_expected.txt"
+        local prefix="s3://$METADATA_BUCKET/datasets/$accession/"
+        if ! s3cmd -c "$S3CMD_CONFIG_METADATA" ls -r "$prefix" > "$dir/landing_page_s3.raw" 2> "$dir/landing_page_s3.err"; then
+            echo "${RED}  Error: could not list $prefix: $(head -2 "$dir/landing_page_s3.err")${NC}"
+            lp_ok=false; lp_note="could not list $prefix"
+        fi
+        awk -v p="$prefix" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' "$dir/landing_page_s3.raw" \
+            | grep -v '^$' | sort -u > "$dir/landing_page_s3.txt" || true
+
+        # left-overs in the inbox
+        local user_underscore="${user//@/_}" bucket
+        : > "$dir/landing_page_left_in_inbox.txt"
+        for bucket in $inbox_buckets; do
+            s3cmd -c "$S3CMD_CONFIG_INBOX" ls -r "s3://$bucket/$user_underscore/$folder/LANDING_PAGE/" 2>/dev/null \
+                | awk '{print $NF}' | grep '^s3://' >> "$dir/landing_page_left_in_inbox.txt" || true
+        done
+
+        comm -23 "$dir/landing_page_expected.txt" "$dir/landing_page_s3.txt" > "$dir/landing_page_not_moved.txt"
+        n_lp=$(wc -l < "$dir/landing_page_expected.txt" | tr -d ' ')
+        n_lp_moved=$((n_lp - $(wc -l < "$dir/landing_page_not_moved.txt")))
+        n_lp_left=$(wc -l < "$dir/landing_page_left_in_inbox.txt" | tr -d ' ')
+        local n_thumb_exp n_thumb_moved
+        n_thumb_exp=$(grep -c '^LANDING_PAGE/THUMBNAILS/' "$dir/landing_page_expected.txt" || true)
+        n_thumb_moved=$(comm -12 "$dir/landing_page_expected.txt" "$dir/landing_page_s3.txt" | grep -c '^LANDING_PAGE/THUMBNAILS/' || true)
+
+        echo "  landing page files: $n_lp uploaded ($n_thumb_exp thumbnails), $n_lp_moved in $prefix ($n_thumb_moved thumbnails)"
+        if [[ "$n_lp" -eq 0 ]]; then
+            echo "${RED}  no landing page files were uploaded for this clinical dataset${NC}"
+            lp_ok=false; lp_note="no landing page files"
+        elif ! grep -qx 'LANDING_PAGE/landing_page.xml' "$dir/landing_page_expected.txt"; then
+            echo "${YELLOW}  note: no LANDING_PAGE/landing_page.xml among the uploaded landing page files${NC}"
+        fi
+        report_list "landing page files not moved" "$(wc -l < "$dir/landing_page_not_moved.txt" | tr -d ' ')" "$dir/landing_page_not_moved.txt"
+        report_list "landing page files left in inbox" "$n_lp_left" "$dir/landing_page_left_in_inbox.txt"
+        if [[ -s "$dir/landing_page_not_moved.txt" ]]; then lp_ok=false; lp_note="${lp_note:+$lp_note; }landing page files not moved"; fi
+        if [[ "$n_lp_left" -gt 0 ]]; then lp_ok=false; lp_note="${lp_note:+$lp_note; }landing page files left in inbox"; fi
+    fi
+
+    local verdict="COMPLETE" note=""
+    if [[ ! -s "$dir/expected_image_files.txt" ]]; then verdict="INCOMPLETE"; note="no FILE entries in image.xml"; fi
+    if [[ "$n_missing" -gt 0 || "$n_not_mapped" -gt 0 ]]; then
+        verdict="INCOMPLETE"; note="${note:+$note; }$n_missing missing in db, $n_not_mapped not mapped"
+    fi
+    if [[ "$lp_ok" != true ]]; then verdict="INCOMPLETE"; note="${note:+$note; }$lp_note"; fi
+
+    if [[ "$verdict" == "COMPLETE" ]]; then
+        echo "  ${GREEN}COMPLETE${NC}"
+    else
+        echo "  ${RED}INCOMPLETE: $note${NC}"
+    fi
+    write_summary "$input" "$folder" "$accession" "$user" "$type" "$n_expected" "$n_mapped" "$n_missing" "$n_not_mapped" "$n_lp" "$n_lp_moved" "$n_lp_left" "$verdict" "$note"
+}
+
+# Print a count and the first few entries of a list file
+report_list() {
+    local label="$1" n="$2" file="$3"
+    if [[ "$n" -gt 0 ]]; then
+        echo "${RED}  $label: $n, see $file${NC}"
+        head -5 "$file" | sed 's/^/      /'
+        [[ "$n" -gt 5 ]] && echo "      ..."
+    fi
+}
+
+for input in "${inputs[@]}"; do
+    if [[ "$input" == DATASET_* ]]; then
+        check_folder "$input" "$input"
+    else
+        if ! folders=$(query_folders_of_accession "$input" 2> "$outdir/db_error.txt"); then
+            echo "${RED}== $input: database query failed: $(head -3 "$outdir/db_error.txt")${NC}"
+            write_summary "$input" "" "$input" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
+            continue
+        fi
+        folders=$(echo "$folders" | awk 'NF')
+        if [[ -z "$folders" ]]; then
+            echo "${RED}== $input: no files are mapped to this accession${NC}"
+            write_summary "$input" "" "$input" "" "" "" "0" "" "" "" "" "" "NOT_FOUND" "no files mapped to accession"
+            continue
+        fi
+        for folder in $folders; do
+            check_folder "$input" "$folder" "$input"
+        done
+    fi
+    echo
+done
+
+echo "Summary ($summary_file):"
+# empty fields as "-" so that column does not merge them
+awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$summary_file" \
+    | column -t -s $'\t'
+
+if awk -F'\t' 'NR > 1 && $13 != "COMPLETE" { bad = 1 } END { exit bad ? 0 : 1 }' "$summary_file"; then
+    exit 1
+fi
+exit 0
