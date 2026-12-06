@@ -2,7 +2,14 @@
 set -euo pipefail
 
 # Configuration and Defaults
-s3cmdconf=$HOME/.sda/s3cmd-bp-master-archive.conf
+# The archive is spread over several S3 endpoints (s3a2 and s3a5), each with
+# its own s3cmd config. Every archive bucket (archive.N, archive-YYYY-MM) on
+# every endpoint is searched until the file is found.
+default_s3cmdconfs=(
+    "$HOME/.sda/s3cmd-bp-master-archive.conf"
+    "$HOME/.sda/s3cmd-bp-master-archive-s3a5.conf"
+)
+s3cmdconfs=()
 SCRIPT_PATH=$(dirname "$0")
 outdir=.
 mapfile=""
@@ -15,7 +22,8 @@ The mapfile is a list of fileids and filepath, one per line.
 
 Options:
   -h, --help         Show this help message and exit
-  -s3cmdconf <path>  Path to the s3cmd configuration file (default: $s3cmdconf)
+  -s3cmdconf <path>  s3cmd configuration file of an archive endpoint; can be given
+                     several times (default: ${default_s3cmdconfs[*]})
   -outdir <path>     Output directory (default: current directory)
   -mapfile <path>       Path to the map file (default: none)
 "
@@ -38,21 +46,29 @@ RetrieveFile(){
         return 1
     fi
 
-    # 2. Attempt retrieval from the first S3 bucket
-    # List all archive buckets and try to retrieve the file from each until successful
-    BUCKETS=($(s3cmd -c "$s3cmdconf" ls s3:// | grep "/\<archive.[0-9]\>" | awk '{print $3}' | sed 's/s3:\/\///' | sort -r))
-    BUCKETS+=("archive-2024-01")
-    BUCKETS+=("archive-2025-11")
-    # loop through the buckets in reverse order (archive.2, archive.1, etc.)
-    for bucket in "${BUCKETS[@]}"; do
-        echo "Attempting download from $bucket"
-        if s3cmd -c "$s3cmdconf" get "s3://${bucket}/${fileid}" "$tmpdir/$fileid.newstorage"; then
-            echo "Success: Retrieved $fileid from $bucket"
-            break
-        else
-            echo "Warning: File $fileid not found in $bucket. Trying next bucket..."
+    # 2. Find the file in the archive buckets of all endpoints and download it
+    rm -f "$tmpdir/$fileid.newstorage"
+    local i conf bucket found=""
+    for i in "${!loc_confs[@]}"; do
+        conf="${loc_confs[$i]}"
+        bucket="${loc_buckets[$i]}"
+        # exact key match ("ls" lists by prefix); </dev/null keeps s3cmd from
+        # reading the mapfile loop's stdin
+        if s3cmd -c "$conf" ls "s3://${bucket}/${fileid}" < /dev/null 2>/dev/null \
+            | awk -v k="s3://${bucket}/${fileid}" '$NF == k {f = 1} END {exit !f}'; then
+            echo "Found $fileid in s3://$bucket ($(basename "$conf"))"
+            if s3cmd -c "$conf" get --force "s3://${bucket}/${fileid}" "$tmpdir/$fileid.newstorage" < /dev/null; then
+                found="$bucket"
+                break
+            fi
+            echo "Warning: download of $fileid from s3://$bucket failed, trying the other buckets"
         fi
     done
+
+    if [[ -z "$found" ]]; then
+        echo "Error: $fileid not found in any archive bucket (searched: ${searched_locations})"
+        return 1
+    fi
 
     # 4. Verify the file actually has content before proceeding
     if [ ! -s "$tmpdir/$fileid.newstorage" ]; then
@@ -91,7 +107,7 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         -s3cmdconf)
-            s3cmdconf="$2"; shift 2
+            s3cmdconfs+=("$2"); shift 2
             ;;
         -outdir)
             outdir="$2"
@@ -111,8 +127,30 @@ done
 
 # --- Validations ---
 
-if [ ! -f "$s3cmdconf" ]; then
-    echo "S3CMD config file not found: $s3cmdconf"
+if [ ${#s3cmdconfs[@]} -eq 0 ]; then
+    # defaults: use the ones that exist
+    for conf in "${default_s3cmdconfs[@]}"; do
+        if [ -f "$conf" ]; then
+            s3cmdconfs+=("$conf")
+        else
+            echo "Warning: s3cmd config $conf not found, skipping that endpoint"
+        fi
+    done
+    if [ ${#s3cmdconfs[@]} -eq 0 ]; then
+        echo "Error: none of the s3cmd config files exist: ${default_s3cmdconfs[*]}"
+        exit 1
+    fi
+else
+    for conf in "${s3cmdconfs[@]}"; do
+        if [ ! -f "$conf" ]; then
+            echo "S3CMD config file not found: $conf"
+            exit 1
+        fi
+    done
+fi
+
+if [ ${#file_ids[@]} -eq 0 ] && [ -z "$mapfile" ]; then
+    echo "$usage"
     exit 1
 fi
 
@@ -128,6 +166,35 @@ if ! vault kv get -field=private_key bp-secrets/crypt4gh > /dev/null 2>&1; then
 fi
 
 
+# --- Archive locations ---
+# List the archive buckets of every endpoint once: (config, bucket) pairs,
+# newest bucket first on each endpoint (archive.3, archive.2, archive.1,
+# archive-2025-11, archive-2024-01).
+loc_confs=()
+loc_buckets=()
+searched_locations=""
+for conf in "${s3cmdconfs[@]}"; do
+    if ! buckets=$(s3cmd -c "$conf" ls s3:// < /dev/null); then
+        echo "Warning: could not list buckets with $conf, skipping that endpoint"
+        continue
+    fi
+    for bucket in $(echo "$buckets" | awk '{print $NF}' | sed 's|^s3://||' \
+                    | grep -E '^archive([.][0-9]+|-[0-9]{4}-[0-9]{2})$' \
+                    | awk '{ if ($0 ~ /^archive[.]/) { n = substr($0, 9); print 1, n, $0 }
+                             else { d = substr($0, 9); gsub(/-/, "", d); print 0, d, $0 } }' \
+                    | sort -k1,1nr -k2,2nr | awk '{print $3}'); do
+                    # archive.N numerically, newest first, then archive-YYYY-MM newest first
+        loc_confs+=("$conf")
+        loc_buckets+=("$bucket")
+        searched_locations="$searched_locations $(basename "$conf" .conf):$bucket"
+    done
+done
+if [ ${#loc_buckets[@]} -eq 0 ]; then
+    echo "Error: no archive buckets found on any endpoint"
+    exit 1
+fi
+echo "Archive buckets to search:$searched_locations"
+
 # --- Main Execution ---
 
 tmpdir=$(mktemp -d)
@@ -141,16 +208,25 @@ trap 'rm -rf "$tmpdir"' EXIT
 # when a mapfile is provided, read fileids from the mapfile and then use the
 # script map_fileid_to_filepath.sh to store files in the appropriate locations based on the map file
 
+# A file that cannot be retrieved is reported and skipped; the exit code is 1
+# if any file failed.
+nfailed=0
 if [[ -n "$mapfile" ]]; then
     while IFS= read -r line; do
         fileid=$(echo "$line" | awk '{print $1}')
-        RetrieveFile "$fileid"
+        [[ -z "$fileid" ]] && continue
+        RetrieveFile "$fileid" || nfailed=$((nfailed + 1))
     done < "$mapfile"
     bash "$SCRIPT_PATH/map_fileid_to_filepath.sh" -m "$mapfile" -s "$outdir" -o "$outdir"
     echo "Files have been organized based on the map file and output to $outdir."
 else
     for fileid in "${file_ids[@]}"; do
-        RetrieveFile "$fileid"
+        RetrieveFile "$fileid" || nfailed=$((nfailed + 1))
     done
     echo "Files have been retrieved and are available in $outdir."
+fi
+
+if [ "$nfailed" -gt 0 ]; then
+    echo "Error: $nfailed file(s) could not be retrieved"
+    exit 1
 fi
