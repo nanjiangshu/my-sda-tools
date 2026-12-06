@@ -18,6 +18,12 @@
 #
 # Requirements: kubectl access to the target cluster, s3cmd configs in ~/.sda,
 # and a vault login (to decrypt image.xml, via retrieve_c4ghfile_using_fileid.sh).
+#
+# Database queries always filter on submission_user so that they use the
+# (submission_user, submission_file_path COLLATE "C") index, like the API's
+# GetUserFiles query. When the user is not given with -u, the users of a folder
+# are found first with a fast loose index scan over the distinct users. Queries
+# cancelled by a replica recovery conflict are retried.
 
 set -uo pipefail
 export LC_ALL=C
@@ -28,6 +34,9 @@ target="bp-prod"
 outdir="check_complete"
 listfile=""
 reuse=false
+user_opt=""
+db_service=""
+db_retries=3
 inbox_buckets="inbox inbox-2024-01"
 S3CMD_CONFIG_INBOX="${S3CMD_CONFIG_INBOX:-$HOME/.sda/s3cmd-bp-master-inbox.conf}"
 S3CMD_CONFIG_METADATA="${S3CMD_CONFIG_METADATA:-$HOME/.sda/s3cmd-bp-master-metadata.conf}"
@@ -37,11 +46,15 @@ usage="Usage: $0 [OPTIONS] <DATASET_FOLDER|DATASET_ACCESSION> [...]
 
 Options:
   -l <file>              read dataset folders / accessions from a file, one per line
+  -u <user>              submission user (default: looked up in the database)
                          ('#' comments and empty lines are ignored)
   -o <dir>               output directory (default: $outdir)
   -target <target>       bp-prod (default) or bp-staging
   -inbox-buckets <list>  inbox buckets to search for left-over landing pages
                          (default: \"$inbox_buckets\")
+  -db-service <svc>      postgres service to query (default: the target's -ro service)
+  -db-retries <n>        retries when a query is cancelled by a recovery conflict
+                         (default: $db_retries)
   -reuse                 reuse an image.xml already downloaded into the output
                          directory instead of fetching it from the archive again
   -h, --help             show this help
@@ -59,6 +72,9 @@ while [[ $# -gt 0 ]]; do
         -l) listfile="$2"; shift 2 ;;
         -o) outdir="$2"; shift 2 ;;
         -target) target="$2"; shift 2 ;;
+        -u) user_opt="$2"; shift 2 ;;
+        -db-service) db_service="$2"; shift 2 ;;
+        -db-retries) db_retries="$2"; shift 2 ;;
         -inbox-buckets) inbox_buckets="$2"; shift 2 ;;
         -reuse) reuse=true; shift ;;
         -h|--help) echo "$usage"; exit 0 ;;
@@ -101,6 +117,7 @@ case $target in
     bp-staging) namespace="sda-staging"; service="svc/cnpg-sda-staging-ro" ;;
     *) echo "Unknown target: $target" >&2; exit 1 ;;
 esac
+[[ -n "$db_service" ]] && service="$db_service"
 
 for conf in "$S3CMD_CONFIG_INBOX" "$S3CMD_CONFIG_METADATA"; do
     if [[ ! -f "$conf" ]]; then
@@ -119,16 +136,65 @@ mkdir -p "$outdir"
 
 # Run a read-only SQL query given on stdin. Extra arguments are passed to psql,
 # e.g. -v folder=X, so values are quoted by psql (:'folder') and not by us.
+# A query on a hot-standby replica can be cancelled when it conflicts with WAL
+# replay ("canceling statement due to conflict with recovery"); such a query is
+# retried up to $db_retries times with an increasing pause.
 run_sql() {
-    kubectl -n "$namespace" exec -i "$service" -c postgres -- \
-        psql -X -q -tA -v ON_ERROR_STOP=1 -U postgres -d sda "$@"
+    local sql err out attempt=0 rc
+    sql=$(cat)
+    err=$(mktemp)
+    while :; do
+        out=$(printf '%s\n' "$sql" | kubectl -n "$namespace" exec -i "$service" -c postgres -- \
+            psql -X -q -tA -v ON_ERROR_STOP=1 -U postgres -d sda "$@" 2> "$err")
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+            [[ -n "$out" ]] && printf '%s\n' "$out"
+            rm -f "$err"
+            return 0
+        fi
+        if grep -q 'conflict with recovery' "$err" && (( attempt < db_retries )); then
+            attempt=$((attempt + 1))
+            echo "  query cancelled by a recovery conflict, retry $attempt/$db_retries in $((attempt * 5)) s" >&2
+            sleep $((attempt * 5))
+            continue
+        fi
+        cat "$err" >&2
+        rm -f "$err"
+        return $rc
+    done
 }
 
-# All files of a dataset folder with their mapping:
-# id|submission_user|submission_file_path|stable_id|last_event|mapped accessions (comma separated)
-query_folder_files() {
+# Users that have files in a dataset folder. The files indexes all start with
+# submission_user, so a prefix match without a user would scan the whole table.
+# Instead walk the distinct users with a loose index scan (one index probe per
+# user) and probe each user's (user, path COLLATE "C") index for the folder.
+query_folder_users() {
     local folder="$1"
     run_sql -v folder="$folder/" <<'SQL'
+-- q:folder_users
+WITH RECURSIVE users AS (
+    SELECT min(submission_user) AS u FROM sda.files
+    UNION ALL
+    SELECT (SELECT min(f.submission_user) FROM sda.files f WHERE f.submission_user > users.u)
+    FROM users WHERE users.u IS NOT NULL
+)
+SELECT users.u
+FROM users
+WHERE users.u IS NOT NULL
+  AND EXISTS (
+    SELECT 1 FROM sda.files f
+    WHERE f.submission_user = users.u
+      AND f.submission_file_path COLLATE "C" >= :'folder'
+      AND f.submission_file_path COLLATE "C" < :'folder' || chr(1114111)
+  );
+SQL
+}
+
+# All files of one user in a dataset folder with their mapping:
+# id|submission_user|submission_file_path|stable_id|last_event|mapped accessions (comma separated)
+query_user_folder_files() {
+    local user="$1" folder="$2"
+    run_sql -v user="$user" -v folder="$folder/" <<'SQL'
 -- q:folder_files
 SELECT f.id, f.submission_user, f.submission_file_path,
        COALESCE(f.stable_id, ''), COALESCE(f.last_event, ''),
@@ -136,14 +202,31 @@ SELECT f.id, f.submission_user, f.submission_file_path,
 FROM sda.files f
     LEFT JOIN sda.file_dataset fd ON fd.file_id = f.id
     LEFT JOIN sda.datasets d ON d.id = fd.dataset_id
-WHERE f.submission_file_path COLLATE "C" >= :'folder'
+WHERE f.submission_user = :'user'
+  AND f.submission_file_path COLLATE "C" >= :'folder'
   AND f.submission_file_path COLLATE "C" < :'folder' || chr(1114111)
 GROUP BY f.id
 ORDER BY f.submission_file_path, f.created_at;
 SQL
 }
 
-# Dataset folders (first path component) of the files mapped to an accession
+# All files of a dataset folder: of the -u user if given, else of every user
+# that has files in it.
+query_folder_files() {
+    local folder="$1" users u
+    if [[ -n "$user_opt" ]]; then
+        users="$user_opt"
+    else
+        users=$(query_folder_users "$folder") || return 1
+    fi
+    for u in $users; do
+        query_user_folder_files "$u" "$folder" || return 1
+    done
+}
+
+# Dataset folders (first path component) of the files mapped to an accession.
+# Uses datasets.stable_id (unique), file_dataset(dataset_id, id) and the files
+# primary key, so it is index-backed.
 query_folders_of_accession() {
     local accession="$1"
     run_sql -v accession="$accession" <<'SQL'
@@ -175,7 +258,7 @@ check_folder() {
     echo "== $folder (input: $input)"
 
     if ! query_folder_files "$folder" > "$db" 2> "$dir/db_error.txt"; then
-        echo "${RED}  Error: database query failed: $(head -3 "$dir/db_error.txt")${NC}"
+        echo "${RED}  Error: database query failed: $(grep -v "recovery conflict, retry" "$dir/db_error.txt" | head -3)${NC}"
         write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
         return
     fi
@@ -377,7 +460,7 @@ for input in "${inputs[@]}"; do
         check_folder "$input" "$input"
     else
         if ! folders=$(query_folders_of_accession "$input" 2> "$outdir/db_error.txt"); then
-            echo "${RED}== $input: database query failed: $(head -3 "$outdir/db_error.txt")${NC}"
+            echo "${RED}== $input: database query failed: $(grep -v "recovery conflict, retry" "$outdir/db_error.txt" | head -3)${NC}"
             write_summary "$input" "" "$input" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
             continue
         fi
