@@ -11,7 +11,11 @@
 #   3. for clinical datasets: every LANDING_PAGE file (landing_page.xml and the
 #      THUMBNAILS) is in s3://public-metadata/datasets/<accession>/LANDING_PAGE/
 #      and none is left in the inbox. This is where sda-bpctl's landingpage
-#      step moves them (the .c4gh extension is dropped).
+#      step moves them (decrypted, the .c4gh extension is dropped).
+#      A file still left in the inbox is only a warning when its copy in
+#      public-metadata has the same size as the decrypted inbox file (the
+#      decrypted size is computed from the Crypt4GH header, without
+#      decrypting); otherwise the dataset is INCOMPLETE.
 #
 # A dataset is clinical when the folder name is not of the form
 # DATASET_<7 hex digits>, or when it has LANDING_PAGE files.
@@ -248,6 +252,31 @@ write_summary() {
     echo "$*" >> "$summary_file"
 }
 
+# Size of the plaintext of a Crypt4GH file, computed from the file size and
+# the header length: the body is a sequence of 64 KiB plaintext segments, each
+# encrypted with a 12-byte nonce and a 16-byte MAC (28 bytes overhead per
+# segment). Prints the size, or fails if the file is not Crypt4GH.
+c4gh_plain_size() {
+    local f="$1" magic npackets off len i total body nseg
+    magic=$(head -c 8 "$f" 2>/dev/null)
+    [[ "$magic" == "crypt4gh" ]] || return 1
+    # little-endian uint32 values; od uses the host byte order, which is
+    # little-endian on x86-64 and arm64
+    npackets=$(od -An -tu4 -j12 -N4 "$f" | tr -d ' ')
+    [[ "$npackets" =~ ^[0-9]+$ ]] || return 1
+    off=16
+    for ((i = 0; i < npackets; i++)); do
+        len=$(od -An -tu4 -j"$off" -N4 "$f" | tr -d ' ')
+        [[ "$len" =~ ^[0-9]+$ && "$len" -gt 4 ]] || return 1
+        off=$((off + len))
+    done
+    total=$(wc -c < "$f" | tr -d ' ')
+    body=$((total - off))
+    (( body >= 0 )) || return 1
+    nseg=$(( (body + 65564 - 1) / 65564 ))
+    echo $((body - 28 * nseg))
+}
+
 # Check one (folder, accession) pair. Arguments: input folder accession(optional)
 check_folder() {
     local input="$1" folder="$2" accession="${3:-}"
@@ -389,7 +418,7 @@ check_folder() {
     fi
 
     # --- landing pages (clinical) ---
-    local n_lp="" n_lp_moved="" n_lp_left="" lp_ok=true lp_note=""
+    local n_lp="" n_lp_moved="" n_lp_left="" lp_ok=true lp_note="" lp_warn=""
     if [[ "$type" == "clinical" ]]; then
         # expected keys relative to datasets/<accession>/
         awk -F'|' '$1 ~ /^LANDING_PAGE\// { sub(/\.c4gh$/, "", $1); print $1 }' "$dir/user_files.txt" | sort -u > "$dir/landing_page_expected.txt"
@@ -401,18 +430,56 @@ check_folder() {
         awk -v p="$prefix" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' "$dir/landing_page_s3.raw" \
             | grep -v '^$' | sort -u > "$dir/landing_page_s3.txt" || true
 
-        # left-overs in the inbox
+        # key|size of the files in public-metadata
+        awk -v p="$prefix" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { k = substr($i, length(p) + 1); if (k != "") print k "|" $3; break } }' \
+            "$dir/landing_page_s3.raw" | sort -u > "$dir/landing_page_s3_sizes.txt"
+
+        # left-overs in the inbox: url|size
         local user_underscore="${user//@/_}" bucket
         : > "$dir/landing_page_left_in_inbox.txt"
         for bucket in $inbox_buckets; do
             s3cmd -c "$S3CMD_CONFIG_INBOX" ls -r "s3://$bucket/$user_underscore/$folder/LANDING_PAGE/" 2>/dev/null \
-                | awk '{print $NF}' | grep '^s3://' >> "$dir/landing_page_left_in_inbox.txt" || true
+                | awk '$NF ~ /^s3:\/\// {print $NF "|" $3}' >> "$dir/landing_page_left_in_inbox.txt" || true
         done
+
+        # A left-over is harmless if its moved copy exists with the same size
+        # as the decrypted inbox file: SAME_SIZE|url|key|decrypted size|public size
+        # Anything else (SIZE_DIFFERS, NOT_IN_PUBLIC, UNREADABLE) is a problem.
+        : > "$dir/landing_page_left_in_inbox_check.txt"
+        local url key psize plain tmpf
+        while IFS='|' read -r url _; do
+            [[ -z "$url" ]] && continue
+            key="${url#s3://*/$user_underscore/$folder/}"
+            key="${key%.c4gh}"
+            psize=$(awk -F'|' -v k="$key" '$1 == k {print $2; exit}' "$dir/landing_page_s3_sizes.txt")
+            if [[ -z "$psize" ]]; then
+                echo "NOT_IN_PUBLIC|$url|$key||" >> "$dir/landing_page_left_in_inbox_check.txt"
+                continue
+            fi
+            tmpf="$dir/inbox_leftover.c4gh"
+            rm -f "$tmpf"
+            if s3cmd -c "$S3CMD_CONFIG_INBOX" get --force "$url" "$tmpf" < /dev/null > /dev/null 2>&1 \
+                && plain=$(c4gh_plain_size "$tmpf"); then
+                if [[ "$plain" == "$psize" ]]; then
+                    echo "SAME_SIZE|$url|$key|$plain|$psize" >> "$dir/landing_page_left_in_inbox_check.txt"
+                else
+                    echo "SIZE_DIFFERS|$url|$key|$plain|$psize" >> "$dir/landing_page_left_in_inbox_check.txt"
+                fi
+            else
+                echo "UNREADABLE|$url|$key||$psize" >> "$dir/landing_page_left_in_inbox_check.txt"
+            fi
+            rm -f "$tmpf"
+        done < "$dir/landing_page_left_in_inbox.txt"
+        grep '^SAME_SIZE|' "$dir/landing_page_left_in_inbox_check.txt" > "$dir/landing_page_left_in_inbox_same_size.txt" || true
+        grep -v '^SAME_SIZE|' "$dir/landing_page_left_in_inbox_check.txt" > "$dir/landing_page_left_in_inbox_problem.txt" || true
 
         comm -23 "$dir/landing_page_expected.txt" "$dir/landing_page_s3.txt" > "$dir/landing_page_not_moved.txt"
         n_lp=$(wc -l < "$dir/landing_page_expected.txt" | tr -d ' ')
         n_lp_moved=$((n_lp - $(wc -l < "$dir/landing_page_not_moved.txt")))
         n_lp_left=$(wc -l < "$dir/landing_page_left_in_inbox.txt" | tr -d ' ')
+        local n_left_same n_left_problem
+        n_left_same=$(wc -l < "$dir/landing_page_left_in_inbox_same_size.txt" | tr -d ' ')
+        n_left_problem=$(wc -l < "$dir/landing_page_left_in_inbox_problem.txt" | tr -d ' ')
         local n_thumb_exp n_thumb_moved
         n_thumb_exp=$(grep -c '^LANDING_PAGE/THUMBNAILS/' "$dir/landing_page_expected.txt" || true)
         n_thumb_moved=$(comm -12 "$dir/landing_page_expected.txt" "$dir/landing_page_s3.txt" | grep -c '^LANDING_PAGE/THUMBNAILS/' || true)
@@ -425,9 +492,13 @@ check_folder() {
             echo "${YELLOW}  note: no LANDING_PAGE/landing_page.xml among the uploaded landing page files${NC}"
         fi
         report_list "landing page files not moved" "$(wc -l < "$dir/landing_page_not_moved.txt" | tr -d ' ')" "$dir/landing_page_not_moved.txt"
-        report_list "landing page files left in inbox" "$n_lp_left" "$dir/landing_page_left_in_inbox.txt"
+        report_list "landing page files left in inbox, not (correctly) moved" "$n_left_problem" "$dir/landing_page_left_in_inbox_problem.txt"
+        if [[ "$n_left_same" -gt 0 ]]; then
+            echo "${YELLOW}  warning: $n_left_same landing page file(s) are still in the inbox, but their copies in $prefix have the same size; see $dir/landing_page_left_in_inbox_same_size.txt${NC}"
+            lp_warn="$n_left_same landing page file(s) still in inbox (moved copies have the same size)"
+        fi
         if [[ -s "$dir/landing_page_not_moved.txt" ]]; then lp_ok=false; lp_note="${lp_note:+$lp_note; }landing page files not moved"; fi
-        if [[ "$n_lp_left" -gt 0 ]]; then lp_ok=false; lp_note="${lp_note:+$lp_note; }landing page files left in inbox"; fi
+        if [[ "$n_left_problem" -gt 0 ]]; then lp_ok=false; lp_note="${lp_note:+$lp_note; }$n_left_problem landing page file(s) left in inbox without a same-size moved copy"; fi
     fi
 
     local verdict="COMPLETE" note=""
@@ -438,8 +509,14 @@ check_folder() {
     if [[ "$lp_ok" != true ]]; then verdict="INCOMPLETE"; note="${note:+$note; }$lp_note"; fi
 
     if [[ "$verdict" == "COMPLETE" ]]; then
-        echo "  ${GREEN}COMPLETE${NC}"
+        if [[ -n "$lp_warn" ]]; then
+            note="warning: $lp_warn"
+            echo "  ${GREEN}COMPLETE${NC} ${YELLOW}(with warning: $lp_warn)${NC}"
+        else
+            echo "  ${GREEN}COMPLETE${NC}"
+        fi
     else
+        [[ -n "$lp_warn" ]] && note="$note; warning: $lp_warn"
         echo "  ${RED}INCOMPLETE: $note${NC}"
     fi
     write_summary "$input" "$folder" "$accession" "$user" "$type" "$n_expected" "$n_mapped" "$n_missing" "$n_not_mapped" "$n_lp" "$n_lp_moved" "$n_lp_left" "$verdict" "$note"
