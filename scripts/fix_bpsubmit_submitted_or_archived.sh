@@ -3,9 +3,12 @@ set -euo pipefail
 
 # Description: This script fixes files of a dataset folder that are stuck in
 # the ingestion pipeline, based on the last event of each file:
-#   uploaded                   re-ingest the file
-#   submitted, archived, error add an "uploaded" event to the file event log,
-#                              then re-ingest the file
+#   uploaded             re-ingest the file
+#   submitted, archived  add an "uploaded" event to the file event log,
+#                        then re-ingest the file
+#   error                mark the file as removed (mark_files_removed.sh), but
+#                        only if it no longer exists in the s3inbox; error
+#                        files still in the inbox are listed and left as they are
 # By default all four states are handled; -s selects some of them.
 # PRIVATE and LANDING_PAGE files are skipped.
 
@@ -19,7 +22,9 @@ usage="Usage: $0 -u <user_id> -d <dataset_folder> [-s <states>] [-n]
   -n   do not overwrite <dataset_folder>.userfiles.txt, reuse the existing one
 
 Each state is handled separately and asks for confirmation; answering no skips
-that state and goes on to the next one."
+that state and goes on to the next one. For the error state, mark_files_removed.sh
+first checks the s3inbox (s3cmd config: \$S3CMD_CONFIG_INBOX, default
+\$HOME/.sda/s3cmd-bp-master-inbox.conf) and then asks for confirmation."
 
 USER_ID=""
 DATASET_FOLDER=""
@@ -59,7 +64,8 @@ if [ -z "$selected_states" ]; then
 fi
 
 # Fix the files of one state, listed (one file ID per line) in $2.
-# uploaded files are only re-ingested; the others first get an "uploaded" event.
+# uploaded files are only re-ingested; submitted and archived files first get
+# an "uploaded" event; error files are marked as removed if not in the inbox.
 function fix_state() {
     local state="$1"
     local fileidlist_file="$2"
@@ -69,6 +75,14 @@ function fix_state() {
         return 0
     fi
     num_files=$(wc -l < "$fileidlist_file" | tr -d " ")
+    if [ "$state" = "error" ]; then
+        echo "Found $num_files files in error status. Marking those that are no longer in the s3inbox as removed."
+        if ! "$binpath/mark_files_removed.sh" -u "$USER_ID" -d "$DATASET_FOLDER" -s error \
+                -f "$fileidlist_file" -skip-in-inbox; then
+            echo "Warning: marking the error files as removed failed; see above." >&2
+        fi
+        return 0
+    fi
     if [ "$state" = "uploaded" ]; then
         echo "Found $num_files files in uploaded status. Re-ingesting them."
     else
