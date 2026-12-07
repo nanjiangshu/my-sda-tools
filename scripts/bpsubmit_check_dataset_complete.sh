@@ -277,6 +277,13 @@ c4gh_plain_size() {
     echo $((body - 28 * nseg))
 }
 
+# Size in bytes of an object in the metadata bucket, from "s3cmd info"
+# ("File size: N"); empty if it cannot be read.
+public_object_size() {
+    s3cmd -c "$S3CMD_CONFIG_METADATA" info "$1" < /dev/null 2>/dev/null \
+        | awk -F': *' '$1 ~ /^[[:space:]]*File size$/ { gsub(/[^0-9]/, "", $2); print $2; exit }'
+}
+
 # Check one (folder, accession) pair. Arguments: input folder accession(optional)
 check_folder() {
     local input="$1" folder="$2" accession="${3:-}"
@@ -430,11 +437,7 @@ check_folder() {
         awk -v p="$prefix" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' "$dir/landing_page_s3.raw" \
             | grep -v '^$' | sort -u > "$dir/landing_page_s3.txt" || true
 
-        # key|size of the files in public-metadata
-        awk -v p="$prefix" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { k = substr($i, length(p) + 1); if (k != "") print k "|" $3; break } }' \
-            "$dir/landing_page_s3.raw" | sort -u > "$dir/landing_page_s3_sizes.txt"
-
-        # left-overs in the inbox: url|size
+        # left-overs in the inbox: url|size (size as listed, possibly human-readable)
         local user_underscore="${user//@/_}" bucket
         : > "$dir/landing_page_left_in_inbox.txt"
         for bucket in $inbox_buckets; do
@@ -451,9 +454,15 @@ check_folder() {
             [[ -z "$url" ]] && continue
             key="${url#s3://*/$user_underscore/$folder/}"
             key="${key%.c4gh}"
-            psize=$(awk -F'|' -v k="$key" '$1 == k {print $2; exit}' "$dir/landing_page_s3_sizes.txt")
-            if [[ -z "$psize" ]]; then
+            if ! grep -qxF "$key" "$dir/landing_page_s3.txt"; then
                 echo "NOT_IN_PUBLIC|$url|$key||" >> "$dir/landing_page_left_in_inbox_check.txt"
+                continue
+            fi
+            # exact size in bytes: "s3cmd ls" prints rounded sizes (e.g. 250K)
+            # when human_readable_sizes is set in the config, "s3cmd info" never does
+            psize=$(public_object_size "$prefix$key")
+            if [[ -z "$psize" ]]; then
+                echo "UNREADABLE|$url|$key||" >> "$dir/landing_page_left_in_inbox_check.txt"
                 continue
             fi
             tmpf="$dir/inbox_leftover.c4gh"
