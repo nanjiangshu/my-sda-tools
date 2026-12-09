@@ -427,8 +427,9 @@ check_folder() {
     # --- landing pages (clinical) ---
     local n_lp="" n_lp_moved="" n_lp_left="" lp_ok=true lp_note="" lp_warn=""
     if [[ "$type" == "clinical" ]]; then
-        # expected keys relative to datasets/<accession>/
-        awk -F'|' '$1 ~ /^LANDING_PAGE\// { sub(/\.c4gh$/, "", $1); print $1 }' "$dir/user_files.txt" | sort -u > "$dir/landing_page_expected.txt"
+        # expected keys relative to datasets/<accession>/; rows marked removed
+        # (stale uploads replaced by later ones) are not expected
+        awk -F'|' '$1 ~ /^LANDING_PAGE\// && $4 != "removed" { sub(/\.c4gh$/, "", $1); print $1 }' "$dir/user_files.txt" | sort -u > "$dir/landing_page_expected.txt"
         local prefix="s3://$METADATA_BUCKET/datasets/$accession/"
         if ! s3cmd -c "$S3CMD_CONFIG_METADATA" ls -r "$prefix" > "$dir/landing_page_s3.raw" 2> "$dir/landing_page_s3.err"; then
             echo "${RED}  Error: could not list $prefix: $(head -2 "$dir/landing_page_s3.err")${NC}"
