@@ -18,7 +18,7 @@ Usage: $0 [-l LIST_FILE] [-s STATES] [-i INBOX_LISTING]... [DATASET_FOLDER ...]
                    Empty lines and lines starting with '#' are ignored.
   -s STATES        Comma-separated states passed to the fix script (-s) for
                    datasets that do not set STATES in the list file.
-                   Any of: uploaded,submitted,archived,error
+                   Any of: uploaded,submitted,archived,error,registered
                    (default: all of them, as in the fix script)
   -i INBOX_LISTING An s3cmd recursive listing (s3cmd ls -r) used to find the
                    USER_ID of datasets that do not give it. Can be repeated,
