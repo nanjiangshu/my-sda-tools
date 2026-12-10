@@ -18,7 +18,7 @@
 # DELETE are removed with "s3cmd del" after one confirmation (-y skips it).
 #
 # Usage: delete_inbox_leftovers_mapped.sh [-delete [-y]] [-o OUTDIR] [-c S3CMD_CONFIG]
-#            [-namespace NS] [-db-service SVC] LISTING_FILE...
+#            [-namespace NS] [-db-service SVC] [-db-retries N] LISTING_FILE...
 set -euo pipefail
 
 namespace="sda-prod"
@@ -27,9 +27,10 @@ s3cfg="$HOME/.sda/s3cmd-bp-master-inbox.conf"
 outdir="inbox_leftovers_$(date +%Y%m%d_%H%M%S)"
 do_delete=false
 assume_yes=false
+db_retries=5
 listings=()
 
-usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
         -c) s3cfg="$2"; shift 2 ;;
         -namespace) namespace="$2"; shift 2 ;;
         -db-service) service="$2"; shift 2 ;;
+        -db-retries) db_retries="$2"; shift 2 ;;
         -h|--help) usage 0 ;;
         -*) echo "Unknown option $1" >&2; usage 1 ;;
         *) listings+=("$1"); shift ;;
@@ -76,11 +78,39 @@ ORDER BY f.submission_file_path, f.created_at DESC;" |
         psql -X -q -tA -v ON_ERROR_STOP=1 -U postgres -d sda -v user="$1" -v folder="$2/"
 }
 
+# A query on the hot-standby replica can be cancelled when it conflicts with
+# WAL replay ("canceling statement due to conflict with recovery"). Retry such
+# queries up to $db_retries times with an increasing pause; any other error, or
+# running out of retries, stops the script so no plan is made from partial data.
+query_newest_retry() {
+    local user="$1" folder="$2" attempt=0 out err
+    out=$(mktemp); err=$(mktemp)
+    while :; do
+        if query_newest "$user" "$folder" < /dev/null > "$out" 2> "$err"; then
+            sed "s#^#$user|#" "$out"
+            rm -f "$out" "$err"
+            return 0
+        fi
+        if grep -q 'conflict with recovery' "$err" && (( attempt < db_retries )); then
+            attempt=$((attempt + 1))
+            echo "    query cancelled by a recovery conflict, retry $attempt/$db_retries in $((attempt * 5)) s" >&2
+            sleep $((attempt * 5))
+            continue
+        fi
+        cat "$err" >&2
+        rm -f "$out" "$err"
+        return 1
+    done
+}
+
 db="$outdir/db_newest.txt"      # user|path|created+3h|accessions
 : > "$db"
 while IFS='|' read -r user folder; do
     echo "  querying $user $folder"
-    query_newest "$user" "$folder" < /dev/null | sed "s#^#$user|#" >> "$db"
+    if ! query_newest_retry "$user" "$folder" >> "$db"; then
+        echo "Error: database query failed for $user $folder; no plan written" >&2
+        exit 1
+    fi
 done < <(awk -F'|' '{ split($6, p, "/"); print $5 "|" p[1] }' "$objects" | sort -u)
 
 # compare object time with created_at + margin (string compare of YYYY-MM-DD HH:MM)
