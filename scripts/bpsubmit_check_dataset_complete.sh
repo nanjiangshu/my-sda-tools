@@ -16,6 +16,9 @@
 #      public-metadata has the same size as the decrypted inbox file (the
 #      decrypted size is computed from the Crypt4GH header, without
 #      decrypting); otherwise the dataset is INCOMPLETE.
+#      Landing pages are optional (the sda-bpctl validator does not require
+#      them): a clinical dataset without any LANDING_PAGE files is COMPLETE,
+#      with the note "no landing page (optional)".
 #
 # A dataset is clinical when the folder name is not of the form
 # DATASET_<7 hex digits>, or when it has LANDING_PAGE files.
@@ -444,7 +447,7 @@ check_folder() {
     fi
 
     # --- landing pages (clinical) ---
-    local n_lp="" n_lp_moved="" n_lp_left="" lp_ok=true lp_note="" lp_warn=""
+    local n_lp="" n_lp_moved="" n_lp_left="" lp_ok=true lp_note="" lp_warn="" lp_info=""
     if [[ "$type" == "clinical" ]]; then
         # expected keys relative to datasets/<accession>/; rows marked removed
         # (stale uploads replaced by later ones) are not expected
@@ -515,8 +518,10 @@ check_folder() {
 
         echo "  landing page files: $n_lp uploaded ($n_thumb_exp thumbnails), $n_lp_moved in $prefix ($n_thumb_moved thumbnails)"
         if [[ "$n_lp" -eq 0 ]]; then
-            echo "${RED}  no landing page files were uploaded for this clinical dataset${NC}"
-            lp_ok=false; lp_note="no landing page files"
+            # Landing pages are optional: the sda-bpctl validator accepts a
+            # dataset without a LANDING_PAGE folder, so this is only a note.
+            echo "${YELLOW}  note: no landing page files were uploaded (optional)${NC}"
+            lp_info="no landing page (optional)"
         elif ! grep -qx 'LANDING_PAGE/landing_page.xml' "$dir/landing_page_expected.txt"; then
             echo "${YELLOW}  note: no LANDING_PAGE/landing_page.xml among the uploaded landing page files${NC}"
         fi
@@ -548,6 +553,7 @@ check_folder() {
         [[ -n "$lp_warn" ]] && note="$note; warning: $lp_warn"
         echo "  ${RED}INCOMPLETE: $note${NC}"
     fi
+    if [[ -n "$lp_info" ]]; then note="${note:+$note; }$lp_info"; fi
     write_summary "$input" "$folder" "$accession" "$user" "$type" "$n_expected" "$n_mapped" "$n_missing" "$n_not_mapped" "$n_lp" "$n_lp_moved" "$n_lp_left" "$verdict" "$note"
 }
 
