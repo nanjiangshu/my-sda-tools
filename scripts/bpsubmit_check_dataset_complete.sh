@@ -38,6 +38,7 @@ target="bp-prod"
 outdir="check_complete"
 listfile=""
 reuse=false
+skip_complete=false
 user_opt=""
 db_service=""
 db_retries=3
@@ -61,6 +62,9 @@ Options:
                          (default: $db_retries)
   -reuse                 reuse an image.xml already downloaded into the output
                          directory instead of fetching it from the archive again
+  -skip-complete         skip datasets that are COMPLETE in <outdir>/summary.tsv
+                         of a previous run; their rows are copied to the new
+                         summary.tsv (the previous one is kept as summary.tsv.prev)
   -h, --help             show this help
 
 An argument starting with DATASET_ is a dataset folder, anything else a dataset
@@ -81,6 +85,7 @@ while [[ $# -gt 0 ]]; do
         -db-retries) db_retries="$2"; shift 2 ;;
         -inbox-buckets) inbox_buckets="$2"; shift 2 ;;
         -reuse) reuse=true; shift ;;
+        -skip-complete) skip_complete=true; shift ;;
         -h|--help) echo "$usage"; exit 0 ;;
         -*) echo "Unknown option: $1" >&2; echo "$usage" >&2; exit 1 ;;
         *) inputs+=("$1"); shift ;;
@@ -244,12 +249,26 @@ SQL
 }
 
 summary_file="$outdir/summary.tsv"
+prev_summary=""
+if [[ "$skip_complete" == true && -s "$summary_file" ]]; then
+    prev_summary="$summary_file.prev"
+    cp -f "$summary_file" "$prev_summary"
+fi
 printf 'input\tfolder\taccession\tuser\ttype\tn_expected\tn_mapped\tn_missing_in_db\tn_not_mapped\tn_landing_page\tn_landing_page_moved\tn_landing_page_left_in_inbox\tverdict\tnote\n' > "$summary_file"
 
 write_summary() {
     # input folder accession user type n_expected n_mapped n_missing n_not_mapped lp lp_moved lp_left verdict note
     local IFS=$'\t'
     echo "$*" >> "$summary_file"
+}
+
+# Rows of the previous summary for input $1, printed only if there is at least
+# one and every one is COMPLETE (an accession can have one row per folder).
+previous_complete_rows() {
+    [[ -n "$prev_summary" ]] || return 1
+    awk -F'\t' -v inp="$1" '
+        NR > 1 && $1 == inp { rows = rows $0 "\n"; n++; if ($13 != "COMPLETE") bad = 1 }
+        END { if (n == 0 || bad) exit 1; printf "%s", rows }' "$prev_summary"
 }
 
 # Size of the plaintext of a Crypt4GH file, computed from the file size and
@@ -542,7 +561,14 @@ report_list() {
     fi
 }
 
+n_skipped=0
 for input in "${inputs[@]}"; do
+    if [[ "$skip_complete" == true ]] && rows=$(previous_complete_rows "$input"); then
+        echo "${GREEN}== $input: COMPLETE in the previous summary, skipped${NC}"
+        printf '%s\n' "$rows" >> "$summary_file"
+        n_skipped=$((n_skipped + 1))
+        continue
+    fi
     if [[ "$input" == DATASET_* ]]; then
         check_folder "$input" "$input"
     else
@@ -564,6 +590,13 @@ for input in "${inputs[@]}"; do
     echo
 done
 
+if [[ "$skip_complete" == true ]]; then
+    if [[ -n "$prev_summary" ]]; then
+        echo "$n_skipped of ${#inputs[@]} inputs were COMPLETE in the previous summary ($prev_summary) and were skipped."
+    else
+        echo "No previous $summary_file found; all inputs were checked."
+    fi
+fi
 echo "Summary ($summary_file):"
 # empty fields as "-" so that column does not merge them
 awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$summary_file" \
