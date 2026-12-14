@@ -44,7 +44,9 @@ fi
 # 1. Clean IDs (Cross-platform mktemp)
 # On macOS mktemp needs a template; on Linux it's optional. Using a template works on both.
 clean_file=$(mktemp /tmp/clean_ids.XXXXXX)
-sed 's/^[[:space:]]\+//;s/[[:space:]]\+$//' "${stableid_list_file}" > "$clean_file"
+# POSIX sed only (BSD sed on macOS has no \+): strip whitespace and CR from both
+# ends and drop blank lines, so no "" or "id\r" ends up in accession_ids
+sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "${stableid_list_file}" > "$clean_file"
 
 # 2. Create temporary directory for chunks
 tmp_dir=$(mktemp -d /tmp/chunks.XXXXXX)

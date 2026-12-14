@@ -2,3 +2,17 @@ scripts/rst[0-9]*/
 scripts/test_*/
 scripts/example_upload_result[0-9]*/
 .DS_Store
+# scratch dumps (production logs with user ids)
+scripts/tmp/
+
+# keys, decrypted/encrypted data and outputs written by the scripts
+*.pem
+*.c4gh
+c4gh.sec*
+metadata/
+data_all_metadata/
+local_backup_landing_page/
+fileid_filepath_list.txt
+fileid_list.txt
+*.s3.txt
+*.all.txt

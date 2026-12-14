@@ -197,13 +197,15 @@ echo "Archive buckets to search:$searched_locations"
 
 # --- Main Execution ---
 
+# The temp dir (mode 0700) holds the private key; the trap is set before the
+# key is written, so it is removed on every exit path.
 tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
 keyfile="$tmpdir/c4gh.sec.pem"
 
-vault kv get -field=private_key bp-secrets/crypt4gh > "$tmpdir/c4gh.sec.pem"
-export C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh)
-# Clean up temp files AND the sensitive key on exit
-trap 'rm -rf "$tmpdir"' EXIT
+(umask 077 && vault kv get -field=private_key bp-secrets/crypt4gh > "$keyfile")
+C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh)
+export C4GH_PASSPHRASE
 
 # when a mapfile is provided, read fileids from the mapfile and then use the
 # script map_fileid_to_filepath.sh to store files in the appropriate locations based on the map file

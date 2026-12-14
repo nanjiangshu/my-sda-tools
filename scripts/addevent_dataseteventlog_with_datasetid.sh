@@ -93,28 +93,23 @@ echo "Logging event '$event_type' for dataset: $dataset_id"
 #     clock_timestamp()
 # );
 
-# 2. Use a Heredoc to pass the SQL. This is cleaner and handles quotes better.
-# 3. We capture the output to verify if an insert actually happened.
-kubectl -n "$namespace" exec -i "$service" -c postgres -- psql -U postgres -d sda -t -q <<EOF
+# 2. The values are passed as psql variables (:'name'), which psql quotes.
+#    ON_ERROR_STOP makes a failed INSERT (e.g. an unknown event) exit non-zero,
+#    and RETURNING shows that this INSERT, not an older row, created the entry.
+if ! RESULT=$(kubectl -n "$namespace" exec -i "$service" -c postgres -- \
+    psql -X -v ON_ERROR_STOP=1 -U postgres -d sda -tA -q -v ds="$dataset_id" -v ev="$event_type" <<'EOF'
 INSERT INTO sda.dataset_event_log (dataset_id, event, message, event_date)
-VALUES (
-    '$dataset_id',
-    '$event_type',
-    '{}',
-    clock_timestamp()
-);
+VALUES (:'ds', :'ev', '{}', clock_timestamp())
+RETURNING id;
 EOF
+); then
+    echo "Error: Failed to log event '$event_type' for dataset $dataset_id."
+    exit 1
+fi
 
-# 4. Check if the insert was successful by querying the count of rows with the given dataset_id and event_type
-RESULT=$(kubectl -n "$namespace" exec -i "$service" -c postgres -- psql -U postgres -d sda -t -q <<EOF
-SELECT COUNT(*) FROM sda.dataset_event_log WHERE dataset_id = '$dataset_id' AND event = '$event_type';
-EOF
-)
-
-COUNT=$(echo "$RESULT" | tr -d '[:space:]')
-if [[ "$COUNT" -eq 0 ]]; then
+if [[ -z "$(printf '%s' "$RESULT" | tr -d '[:space:]')" ]]; then
     echo "Error: Failed to log event..."
     exit 1
 else
-    echo "Log entry successfully created for dataset $dataset_id with event '$event_type'."
+    echo "Log entry $RESULT successfully created for dataset $dataset_id with event '$event_type'."
 fi

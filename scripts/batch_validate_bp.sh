@@ -92,8 +92,21 @@ if [[ ${#dataset_folder_list[@]} -eq 0 ]]; then
 fi
 
 # Update inbox file list
+# The listing goes to a temp file and replaces the old one only when s3cmd
+# succeeds: a failed listing would otherwise look like "no user" for every
+# dataset, and two runs at once would write the same file.
 inbox_file="/data3/project-sda/misc/bp-submission/inbox-all.s3.txt"
-s3cmd -c $HOME/.sda/s3cmd-bp-master-inbox.conf ls -r  s3://inbox > $inbox_file
+inbox_tmp=$(mktemp "$inbox_file.XXXXXX")
+if ! s3cmd -c "$HOME/.sda/s3cmd-bp-master-inbox.conf" ls -r s3://inbox > "$inbox_tmp" || [[ ! -s "$inbox_tmp" ]]; then
+    rm -f "$inbox_tmp"
+    echo "Error: could not list s3://inbox"
+    exit 1
+fi
+mv "$inbox_tmp" "$inbox_file"
+
+passed=()
+skipped=()
+failed=()
 
 for dataset_folder in "${dataset_folder_list[@]}"; do
     [[ -z "$dataset_folder" ]] && continue
@@ -112,7 +125,7 @@ for dataset_folder in "${dataset_folder_list[@]}"; do
 
         if [[ -z "$users" ]]; then
             echo "Warning: Could not find user for $dataset_folder. Skipping..."
-            exit 0
+            exit 99  # distinct from the validator's own exit codes
         fi
         if [[ $(printf '%s\n' "$users" | wc -l) -gt 1 ]]; then
             echo "Error: $dataset_folder belongs to more than one user: $(echo $users). Skipping..."
@@ -128,4 +141,18 @@ for dataset_folder in "${dataset_folder_list[@]}"; do
         
         "${cmd[@]}"
     )
+    rc=$?
+    case $rc in
+        0) passed+=("$dataset_folder") ;;
+        99) skipped+=("$dataset_folder (no user found)") ;;
+        *) failed+=("$dataset_folder (exit $rc)") ;;
+    esac
 done
+
+echo "=========================================================="
+echo "Passed: ${#passed[@]}, skipped: ${#skipped[@]}, failed: ${#failed[@]}"
+[[ ${#skipped[@]} -gt 0 ]] && printf '  SKIPPED: %s\n' "${skipped[@]}"
+[[ ${#failed[@]} -gt 0 ]] && printf '  FAILED:  %s\n' "${failed[@]}"
+if [[ ${#failed[@]} -gt 0 || ${#skipped[@]} -gt 0 ]]; then
+    exit 1
+fi

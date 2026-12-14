@@ -235,18 +235,21 @@ get_filelist_for_datasetfolder.sh -u "$user_underscore" "$DATASET_FOLDER"
 # Step 2: Dry-run Validation
 # ------------------------------------------------------------------------------
 echo "[+] Running dry-run validation..."
+# A failing validator must not end the script (set -e) before its output is
+# shown, so its exit status is kept in DRY_RUN_RC.
+DRY_RUN_RC=0
 DRY_RUN_OUTPUT=$("$VALIDATOR_CMD" -c prod \
     -u "$USER_ID" \
     -d "$DATASET_FOLDER" \
     -t "$ACCESS_TOKEN" \
     -n "$MAIL_UPLOADER_NAME" \
     -e "$MAIL_UPLOADER" \
-    --dry-run 2>&1)
+    --dry-run 2>&1) || DRY_RUN_RC=$?
 
 echo "$DRY_RUN_OUTPUT"
 
 # Verify dry-run output
-if ! echo "$DRY_RUN_OUTPUT" | grep -q "All checks passed"; then
+if [[ "$DRY_RUN_RC" -ne 0 ]] || ! echo "$DRY_RUN_OUTPUT" | grep -q "All checks passed"; then
     echo "[-] Validation dry-run failed or did not report 'All checks passed'. Aborting." >&2
     exit 1
 fi
@@ -256,12 +259,17 @@ fi
 # ------------------------------------------------------------------------------
 echo "[+] Dry-run passed. Backing up xml-files and xsd-files..."
 mkdir -p bak
-if [[ -d "xml-files" ]]; then
-    mv xml-files bak/
-fi
-if [[ -d "xsd-files" ]]; then
-    mv xsd-files bak/
-fi
+# On a re-run, an older backup is kept under a timestamped name, so bak/xml-files
+# is always this run's copy (organisation.xml is read from it below).
+backup_stamp=$(date +%Y%m%d_%H%M%S)
+for d in xml-files xsd-files; do
+    if [[ -d "$d" ]]; then
+        if [[ -e "bak/$d" ]]; then
+            mv "bak/$d" "bak/$d.$backup_stamp"
+        fi
+        mv "$d" bak/
+    fi
+done
 
 echo "[+] Executing production submission..."
 "$VALIDATOR_CMD" -c prod \
@@ -319,14 +327,16 @@ fi
 
 # Write summary file
 INFO_FILE="${DATASET_FOLDER}.info.conf"
-cat << EOF > "$INFO_FILE"
-export DATASET_FOLDER=${DATASET_FOLDER}
-export USER_ID=${USER_ID}
-export DATASET_ID=${DATASET_ID}
-export MAIL_UPLOADER_NAME="${MAIL_UPLOADER_NAME}"
-export MAIL_UPLOADER="${MAIL_UPLOADER}"
-export MAIL_UPLOADER_ORGANIZATION_NAME="${MAIL_UPLOADER_ORGANIZATION_NAME}"
-EOF
+# Values are written with %q, so names with quotes, $ or backticks stay plain
+# text when the file is sourced.
+{
+    printf 'export DATASET_FOLDER=%q\n' "$DATASET_FOLDER"
+    printf 'export USER_ID=%q\n' "$USER_ID"
+    printf 'export DATASET_ID=%q\n' "$DATASET_ID"
+    printf 'export MAIL_UPLOADER_NAME=%q\n' "$MAIL_UPLOADER_NAME"
+    printf 'export MAIL_UPLOADER=%q\n' "$MAIL_UPLOADER"
+    printf 'export MAIL_UPLOADER_ORGANIZATION_NAME=%q\n' "$MAIL_UPLOADER_ORGANIZATION_NAME"
+} > "$INFO_FILE"
 
 echo "[+] Successfully created summary file: ${INFO_FILE}"
 

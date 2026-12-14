@@ -49,8 +49,8 @@ validate_env() {
 
 setup_secrets() {
     echo "Retrieving secrets from Vault..."
-    RAND_ID=$((RANDOM % 10000))
-    KEYFILE="c4gh.sec.${RAND_ID}.pem"
+    # private temp file (mode 0600), removed by cleanup on exit
+    KEYFILE=$(umask 077 && mktemp "${TMPDIR:-/tmp}/c4gh.sec.XXXXXX")
 
     # Attempt to retrieve key and password
     if ! vault kv get -field=private_key bp-secrets/crypt4gh > "$KEYFILE" 2>/dev/null; then
@@ -58,7 +58,8 @@ setup_secrets() {
         exit 1
     fi
 
-    export C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh 2>/dev/null)
+    C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh 2>/dev/null || true)
+    export C4GH_PASSPHRASE
 
     if [[ -z "$C4GH_PASSPHRASE" ]]; then
         echo "Error: Could not retrieve passphrase."

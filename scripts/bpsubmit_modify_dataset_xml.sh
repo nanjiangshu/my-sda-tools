@@ -99,11 +99,15 @@ fi
 cp "$dataset_file" "$workdir/dataset.xml"
 
 # prepare for encryption
+# The private key goes to a private temp file (mode 0600); the trap removes it
+# and the intermediate files on every exit path, including failures.
 public_key_file="$workdir/bp_key.pub"
-private_key_file="$workdir/c4gh.sec.pem"
-curl https://raw.githubusercontent.com/NBISweden/EGA-SE-user-docs/main/crypt4gh_bp_key.pub -o "$public_key_file"
+private_key_file=$(umask 077 && mktemp "${TMPDIR:-/tmp}/c4gh.sec.XXXXXX")
+trap 'rm -f "$private_key_file" "$public_key_file" "$workdir/dataset.xml.bak" "$workdir/dataset.xml.c4gh"; unset C4GH_PASSPHRASE' EXIT
+curl -fsS https://raw.githubusercontent.com/NBISweden/EGA-SE-user-docs/main/crypt4gh_bp_key.pub -o "$public_key_file"
 vault kv get -field=private_key bp-secrets/crypt4gh > "$private_key_file"
-export C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh)
+C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh)
+export C4GH_PASSPHRASE
 
 modify_dataset() {
     local dataset_id="$1"
@@ -116,8 +120,16 @@ modify_dataset() {
     fi
     # if not, add the accession attribute to the DATASET element
     sed -i.bak -E "s/(<DATASET[^>]* alias=\"[^\"]*\")/\1 accession=\"$dataset_id\"/g" "$dataset_file"
+    # sed changes nothing when the DATASET element does not match the pattern
+    # (e.g. it spans several lines); never upload an unchanged file
+    if ! grep -q "<DATASET[^>]* accession=\"$dataset_id\"" "$dataset_file"; then
+        echo "ERROR: could not add accession=\"$dataset_id\" to the DATASET element of $dataset_file"
+        exit 1
+    fi
 
-    C4GHGEN=$(crypt4gh generate 2>&1)
+    # the probe exits non-zero on some crypt4gh versions; under set -e that
+    # would end the script silently, so its status is ignored
+    C4GHGEN=$(crypt4gh generate 2>&1 || true)
     if [[ $C4GHGEN != *"the required flag"* ]]; then
         if ! crypt4gh encrypt --sk "$private_key_file" --recipient_pk "$public_key_file" < "$dataset_file" > "$dataset_file.c4gh"; then
             echo "ERROR: Encryption failed"
@@ -140,5 +152,4 @@ modify_dataset() {
 
 modify_dataset "$dataset_id" "$dataset_folder" "$workdir/dataset.xml" 
 
-# clean up intermediate files
-rm -f "$workdir/dataset.xml.bak" "$workdir/dataset.xml.c4gh" "$public_key_file" "$private_key_file"
+# intermediate files and the private key are removed by the EXIT trap

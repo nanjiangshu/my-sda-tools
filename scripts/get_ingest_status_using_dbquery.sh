@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR=$(dirname "$0")
 binpath=$(realpath -- "$SCRIPT_DIR")
 
-usage="Usage: $0 [--overwrite] -u <user> -d <dataset_folder> -o <outdir> [-b <batch_size>] [--verbose] [-t|--time]"
+usage="Usage: $0 [--overwrite] -u <user> -d <dataset_folder> -o <outdir> [--verbose] [-t|--time]"
 
 user=""
 dataset_folder=""
@@ -14,7 +14,6 @@ outdir=""
 overwrite=false
 verbose=false
 show_time=false
-batch_size=500
 
 while [[ $# -gt 0 ]]; do
     key="$1"
@@ -32,11 +31,6 @@ while [[ $# -gt 0 ]]; do
         -o)
             [[ $# -lt 2 ]] && { echo "Error: Option -o requires an argument."; echo "$usage"; exit 1; }
             outdir="$2"
-            shift 2
-            ;;
-        -b)
-            [[ $# -lt 2 ]] && { echo "Error: Option -b requires an argument."; echo "$usage"; exit 1; }
-            batch_size="$2"
             shift 2
             ;;
         --overwrite)
@@ -67,12 +61,13 @@ fi
 
 mkdir -p "$outdir"
 
-# Sanitize dataset_folder for use in filenames (replaces '/' with '_')
-dataset_stem=$(echo "$dataset_folder" | tr '/' '_')
+# Sanitize user and dataset_folder for use in filenames ('/' and '@' become '_').
+# The user is part of the cache name, so another user's results for the same
+# folder name are never reused.
+user_stem=$(printf '%s' "$user" | tr '/@' '__')
+dataset_stem=$(printf '%s' "$dataset_folder" | tr '/' '_')
 
-userfiles_file="$outdir/$dataset_stem.userfiles.txt"
-fileidlist_file="$outdir/$dataset_stem.fileidlist.txt"
-statuslist_file="$outdir/$dataset_stem.status.list.txt"
+userfiles_file="$outdir/$user_stem.$dataset_stem.userfiles.txt"
 
 # Helper function to execute and conditionally time commands
 run_script() {
@@ -94,7 +89,15 @@ if [[ "$overwrite" == "true" || ! -f "$userfiles_file" ]]; then
 "$binpath/query_userfiles.sh" -u "$user" -d "$dataset_folder" > "$userfiles_file"
 EOF
     fi
-    run_script "query_userfiles.sh" bash "$binpath/query_userfiles.sh" -u "$user" -d "$dataset_folder" > "$userfiles_file"
+    # write to a temp file first, so a failed query never leaves a truncated
+    # cache that later runs would reuse
+    tmp_userfiles=$(mktemp "$userfiles_file.XXXXXX")
+    if ! run_script "query_userfiles.sh" bash "$binpath/query_userfiles.sh" -u "$user" -d "$dataset_folder" > "$tmp_userfiles"; then
+        rm -f "$tmp_userfiles"
+        echo "Error: query_userfiles.sh failed for user $user, folder $dataset_folder" >&2
+        exit 1
+    fi
+    mv "$tmp_userfiles" "$userfiles_file"
 fi
 
 if [[ ! -s "$userfiles_file" ]]; then

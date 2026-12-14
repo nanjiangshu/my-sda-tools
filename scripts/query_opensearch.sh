@@ -107,4 +107,12 @@ json_payload="${json_payload} }"
 
 
 # 4. Use the dynamically built JSON payload in the curl command
-curl -u "$guser:$gpass" -XGET "https://opensearch.bp-v2.bp.nbis.se/logstash-cluster-logs-*/_search" -H 'Content-Type: application/json' -d "$json_payload"
+# The credentials go to curl in a config read from a file descriptor, so `ps`
+# does not show them ('\' and '"' are escaped for the config syntax).
+curl_auth_config() {
+    local cred="$guser:$gpass"
+    cred=${cred//\\/\\\\}
+    cred=${cred//\"/\\\"}
+    printf 'user = "%s"\n' "$cred"
+}
+curl -K <(curl_auth_config) -XGET "https://opensearch.bp-v2.bp.nbis.se/logstash-cluster-logs-*/_search" -H 'Content-Type: application/json' -d "$json_payload"

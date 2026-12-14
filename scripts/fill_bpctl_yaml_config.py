@@ -170,7 +170,10 @@ def generate_config():
 
     # 4. Write the final config
     try:
-        with open(OUTPUT_FILE, 'w') as f:
+        # the config holds the access token and the mail password: owner-only (0600)
+        fd = os.open(OUTPUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(OUTPUT_FILE, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             yaml.dump(config_data, f, default_flow_style=False, sort_keys=False, width=float('inf'))
             print(f"✅ Successfully generated: {OUTPUT_FILE}")
     except PermissionError:
