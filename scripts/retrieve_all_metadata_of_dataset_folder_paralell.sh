@@ -32,15 +32,34 @@ if [[ $# -gt 0 ]]; then
   datasetIDList+=("$@")
 fi
 
-# dataset IDs from file
+# Dataset IDs from file, added to those given on the command line.
+# Blank lines and '#' comments are skipped: an empty ID would otherwise match
+# the METADATA of every dataset.
 if [[ -n "$datasetIDListFile" ]]; then
-  mapfile -t datasetIDList < <(tr -d '\r' < "$datasetIDListFile")
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    [[ -n "$line" ]] && datasetIDList+=("$line")
+  done < "$datasetIDListFile"
 fi
 
 if [[ ${#datasetIDList[@]} -eq 0 ]]; then
   echo "Error: No dataset IDs provided"
   exit 1
 fi
+
+# Each ID must be a plain folder name; this also keeps it safe inside the SQL regex.
+folder_regex=""
+for ds in "${datasetIDList[@]}"; do
+  if [[ ! "$ds" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "Error: invalid dataset folder ID: '$ds'"
+    exit 1
+  fi
+  folder_regex+="${folder_regex:+|}${ds//./\\.}"
+done
+# Matches <folder>/METADATA/ at the start of the path or after a '/', so
+# DATASET_X does not match DATASET_X2 or xDATASET_X.
+folder_regex="(^|/)(${folder_regex})/METADATA/"
 
 # -----------------------------
 # Vault authentication check
@@ -62,29 +81,16 @@ fileidFilePathListFile="$tmpdir/fileid_filepath_list.txt"
 fileidListFile="$tmpdir/fileid_list.txt"
 
 # -----------------------------
-# Build SQL condition
-# -----------------------------
-echo "Preparing dataset filter..."
-
-like_conditions=()
-
-for ds in "${datasetIDList[@]}"; do
-  like_conditions+=("submission_file_path LIKE '%${ds}/METADATA/%'")
-done
-
-sql_filter=$(IFS=" OR "; echo "${like_conditions[*]}")
-
-# -----------------------------
 # Query database
 # -----------------------------
 echo "Querying database..."
 
-kubectl -n sda-prod exec svc/postgres-cluster-ro -c postgres -- \
-psql -tA -U postgres -d sda -c "
+  kubectl -n sda-prod exec -i svc/postgres-cluster-ro -c postgres -- \
+    psql -X -v ON_ERROR_STOP=1 -tA -U postgres -d sda -v re="$folder_regex" > "$fileidFilePathListFile" <<'SQL'
 SELECT id, submission_file_path
 FROM sda.files
-WHERE $sql_filter
-" > "$fileidFilePathListFile"
+WHERE submission_file_path ~ :'re'
+SQL
 
 if [[ ! -s "$fileidFilePathListFile" ]]; then
   echo "No metadata files found."

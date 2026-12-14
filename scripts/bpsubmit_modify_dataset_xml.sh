@@ -130,9 +130,9 @@ modify_dataset() {
         fi
     fi
 
-    s3cmd -c $S3CMD_INBOX_CONFIG del s3://"$INBOX_BUCKET"/"$user_id"/"$dataset_folder"/METADATA/dataset.xml.c4gh
-
-    s3cmd -c $S3CMD_INBOX_CONFIG put "$workdir/dataset.xml.c4gh" s3://"$INBOX_BUCKET"/"$user_id"/"$dataset_folder"/METADATA/dataset.xml.c4gh
+    # put overwrites the existing object, so the original is never deleted
+    # before the new version is safely uploaded
+    s3cmd -c "$S3CMD_INBOX_CONFIG" put "$workdir/dataset.xml.c4gh" s3://"$INBOX_BUCKET"/"$user_id"/"$dataset_folder"/METADATA/dataset.xml.c4gh
 
     # show in green color for done
     echo -e "\e[32mDataset $dataset_id modified and uploaded successfully\e[0m" 

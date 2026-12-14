@@ -306,9 +306,12 @@ public_object_size() {
         | awk -F': *' '$1 ~ /^[[:space:]]*File size$/ { gsub(/[^0-9]/, "", $2); print $2; exit }'
 }
 
-# Check one (folder, accession) pair. Arguments: input folder accession(optional)
+# Check one (folder, accession) pair. Arguments: input folder accession(optional) multi(optional)
+# "multi" is set when the folder is mapped to several accessions; each one then
+# gets its own output directory, so their results (and reused image.xml) are
+# kept apart.
 check_folder() {
-    local input="$1" folder="$2" accession="${3:-}"
+    local input="$1" folder="$2" accession="${3:-}" multi="${4:-}"
     local dir="$outdir/$folder"
     mkdir -p "$dir"
     local db="$dir/db_files.txt"
@@ -342,13 +345,18 @@ check_folder() {
             echo "${YELLOW}  Files of $folder are mapped to several datasets: $(echo $accessions); checking each${NC}"
             local a
             for a in $accessions; do
-                check_folder "$input" "$folder" "$a"
+                check_folder "$input" "$folder" "$a" multi
             done
             return
         fi
         accession="$accessions"
     elif ! grep -qxF "$accession" <<< "$accessions"; then
         echo "${YELLOW}  Warning: no file of $folder is mapped to $accession (mapped to: $(echo $accessions))${NC}"
+    fi
+
+    if [[ "$multi" == multi ]]; then
+        dir="$dir/$accession"
+        mkdir -p "$dir"
     fi
 
     # The submission user is the owner of the files mapped to this accession

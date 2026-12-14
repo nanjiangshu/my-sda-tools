@@ -107,12 +107,19 @@ for dataset_folder in "${dataset_folder_list[@]}"; do
     (
         cd "$dataset_folder" || { echo "Failed to change directory to $dataset_folder"; exit 1; }
         
-        user=$(grep "$dataset_folder" "$inbox_file" | head -n 1 | awk '{print $NF}' | awk -F'/' '{print $4}' | tr '_' '@')
-        
-        if [[ -z "$user" ]]; then
+        # compare the folder field exactly (DATASET_X must not match DATASET_X2)
+        users=$(awk -v d="$dataset_folder" '{ n = split($NF, p, "/"); if (n >= 5 && p[5] == d) print p[4] }' "$inbox_file" | sort -u)
+
+        if [[ -z "$users" ]]; then
             echo "Warning: Could not find user for $dataset_folder. Skipping..."
-            exit 0 
+            exit 0
         fi
+        if [[ $(printf '%s\n' "$users" | wc -l) -gt 1 ]]; then
+            echo "Error: $dataset_folder belongs to more than one user: $(echo $users). Skipping..."
+            exit 1
+        fi
+        # only the domain suffix's "_" becomes "@"
+        user=$(printf '%s' "$users" | sed -E 's/_(lifescience-ri\.eu|elixir-europe\.org)$/@\1/')
 
         bash "$validator" --clean 
         

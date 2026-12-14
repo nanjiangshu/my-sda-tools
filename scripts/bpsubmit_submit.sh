@@ -205,12 +205,21 @@ bash "$SCRIPT_PATH/get_inbox_filelist.sh" -t bp-prod -o .. -a 86400
 # ------------------------------------------------------------------------------
 # Extract USER_ID
 # ------------------------------------------------------------------------------
-USER_ID=$(grep "$DATASET_FOLDER" "$S3_LIST_FILE" | head -n 1 | awk '{print $NF}' | awk -F'/' '{print $4}' | sed 's/_lifescience-ri.eu/@lifescience-ri.eu/g' || true)
+# A listing line ends with s3://<bucket>/<user>/<DATASET_FOLDER>/..., so the
+# folder is compared exactly (DATASET_X must not match DATASET_X2), and the
+# folder must belong to exactly one user.
+USER_IDS=$(awk -v d="$DATASET_FOLDER" '{ n = split($NF, p, "/"); if (n >= 5 && p[5] == d) print p[4] }' "$S3_LIST_FILE" | sort -u)
 
-if [[ -z "$USER_ID" ]]; then
+if [[ -z "$USER_IDS" ]]; then
     echo "[-] Error: Could not determine USER_ID for ${DATASET_FOLDER} from ${S3_LIST_FILE}." >&2
     exit 1
 fi
+if [[ $(printf '%s\n' "$USER_IDS" | wc -l) -gt 1 ]]; then
+    echo "[-] Error: ${DATASET_FOLDER} belongs to more than one user in ${S3_LIST_FILE}:" >&2
+    printf '      %s\n' $USER_IDS >&2
+    exit 1
+fi
+USER_ID=$(printf '%s' "$USER_IDS" | sed -E 's/_(lifescience-ri\.eu|elixir-europe\.org)$/@\1/')
 
 echo "[+] Retrieved USER_ID: ${USER_ID}"
 

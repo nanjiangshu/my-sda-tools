@@ -106,7 +106,7 @@ with last_entries as (
 
 select le.file_id, f.submission_file_path, f.stable_id, le.event, f.created_at from last_entries le
 left join sda.files f on f.id=le.file_id
-AND NOT EXISTS (SELECT 1 FROM sda.file_dataset d WHERE f.id = d.file_id);
+WHERE NOT EXISTS (SELECT 1 FROM sda.file_dataset d WHERE d.file_id = le.file_id);
     "
 }
 
