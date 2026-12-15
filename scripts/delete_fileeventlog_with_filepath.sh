@@ -24,6 +24,13 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     echo "$usage"
     exit 1
 fi
+# an option after the filepath (e.g. a trailing -y) would be taken as the
+# event type or the submission user
+for arg in "${@:2}"; do
+    case $arg in
+        -?*) echo "Error: options must come before the filepath ($arg)" >&2; echo "$usage" >&2; exit 1 ;;
+    esac
+done
 
 filepath=$1
 event_type=$2

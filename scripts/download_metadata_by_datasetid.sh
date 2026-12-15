@@ -22,16 +22,22 @@ dataset_ids=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -outdir) shift; outdir="$1" ;;
-        -s3cmdFile) shift; s3cmdFile="$1" ;;
+        -outdir|-s3cmdFile)
+            if [ $# -lt 2 ] || [[ "$2" == -* ]]; then
+                echo "Error: $1 needs a value" >&2
+                echo "$usage" >&2
+                exit 1
+            fi
+            if [ "$1" = -outdir ]; then outdir="$2"; else s3cmdFile="$2"; fi
+            shift ;;
         -h|--help)  echo "$usage"; exit 0 ;;
         *) dataset_ids+=("$1") ;;
     esac
     shift
 done
 if [ "${#dataset_ids[@]}" -eq 0 ]; then
-  echo "Error: no dataset ID given."
-  echo "$usage"
+  echo "Error: no dataset ID given." >&2
+  echo "$usage" >&2
   exit 1
 fi
 outdir="${outdir:-.}"
