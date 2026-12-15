@@ -8,19 +8,39 @@ set -euo pipefail
 
 MONGO_INITDB_ROOT_USERNAME=$(kubectl -n gdi-prod get secret mongodb-admin-af-beacon -o jsonpath="{.data.username}" | base64 --decode)
 
+clip_password=""
+clip_tool=""
+
+# Clear the clipboard at exit, but only if it still holds the password (the
+# user may have copied something else during the session).
+clear_clipboard() {
+    [[ -n "$clip_password" ]] || return 0
+    case "$clip_tool" in
+        pbcopy)  [[ "$(pbpaste 2>/dev/null)" == "$clip_password" ]] && printf '' | pbcopy ;;
+        wl-copy) [[ "$(wl-paste -n 2>/dev/null)" == "$clip_password" ]] && wl-copy --clear ;;
+        xclip)   [[ "$(xclip -o -selection clipboard 2>/dev/null)" == "$clip_password" ]] && printf '' | xclip -selection clipboard ;;
+    esac
+    return 0
+}
+
 copy_password() {
     local password
     password=$(kubectl -n gdi-prod get secret mongodb-admin-af-beacon -o jsonpath="{.data.password}" | base64 --decode) || return 1
     [[ -n "$password" ]] || return 1
-    if command -v pbcopy >/dev/null 2>&1; then
-        printf '%s' "$password" | pbcopy && trap 'printf "" | pbcopy' EXIT
-    elif command -v wl-copy >/dev/null 2>&1; then
-        printf '%s' "$password" | wl-copy && trap 'wl-copy --clear' EXIT
-    elif command -v xclip >/dev/null 2>&1; then
-        printf '%s' "$password" | xclip -selection clipboard && trap 'printf "" | xclip -selection clipboard' EXIT
+    if command -v pbcopy >/dev/null 2>&1 && command -v pbpaste >/dev/null 2>&1; then
+        clip_tool=pbcopy
+        printf '%s' "$password" | pbcopy || return 1
+    elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1 && command -v wl-paste >/dev/null 2>&1; then
+        clip_tool=wl-copy
+        printf '%s' "$password" | wl-copy || return 1
+    elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
+        clip_tool=xclip
+        printf '%s' "$password" | xclip -selection clipboard || return 1
     else
         return 1
     fi
+    clip_password="$password"
+    trap clear_clipboard EXIT
 }
 
 if copy_password; then

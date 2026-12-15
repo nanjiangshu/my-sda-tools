@@ -277,13 +277,17 @@ EOF
         continue
     fi
     rm -f "$JOB_DIR/config.yaml"
+    redact_rc=0
     awk '/name: CLIENT_ACCESS_TOKEN/ {print; getline; sub(/value:.*/, "value: <redacted>")} {print}' \
-        "$JOB_DIR/job.yaml" > "$JOB_DIR/job.redacted.yaml"
+        "$JOB_DIR/job.yaml" > "$JOB_DIR/job.redacted.yaml" || redact_rc=$?
     # the redaction depends on bpctl's output layout; never keep a copy that
-    # still holds the token
-    # the pattern comes from a file descriptor, so the token is not in grep's argv
-    if grep -qF -f <(printf '%s\n' "$ACCESS_TOKEN") -- "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log"; then
-        echo "[-] the token is still in job.redacted.yaml or render.log; removing the job files" >&2
+    # still holds the token. The pattern comes from a file descriptor, so the
+    # token is not in grep's argv. grep exits 1 only when the token is not
+    # found; a read error (2) or a failed redaction is treated as a leak.
+    grep_rc=0
+    grep -qF -f <(printf '%s\n' "$ACCESS_TOKEN") -- "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log" || grep_rc=$?
+    if [[ "$redact_rc" -ne 0 || "$grep_rc" -ne 1 ]]; then
+        echo "[-] the token is still in job.redacted.yaml or render.log, or they could not be checked; removing the job files" >&2
         rm -f "$JOB_DIR/job.yaml" "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log"
         FAILED+=("$DATASET_FOLDER (token redaction failed)")
         continue

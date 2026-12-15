@@ -1,6 +1,19 @@
 #!/bin/bash
 # set -euo pipefail
 
+# Mode for a cache replaced through mktemp + mv: the old file's mode if it
+# exists (as with a plain ">"), else the umask mode. mktemp itself makes 0600.
+cache_mode() {
+    local m=""
+    if [ -e "$1" ]; then
+        m=$(stat -c %a "$1" 2>/dev/null) || m=$(stat -f %Lp "$1" 2>/dev/null) || m=""
+    fi
+    if [ -z "$m" ]; then
+        m=$(printf '%o' $((0666 & ~0$(umask))))
+    fi
+    echo "$m"
+}
+
 usage="Usage: $0 [-l listfile] [--run] [--check-vault] [dataset_folder_id1 dataset_folder_id2 ...]
 
 Batch validate dataset folders using the validator.sh script. 
@@ -102,8 +115,8 @@ if ! s3cmd -c "$HOME/.sda/s3cmd-bp-master-inbox.conf" ls -r s3://inbox > "$inbox
     echo "Error: could not list s3://inbox"
     exit 1
 fi
-# mktemp makes the file 0600; give it the mode a plain ">" would
-chmod "$(printf '%o' $((0666 & ~0$(umask))))" "$inbox_tmp"
+# mktemp makes the file 0600; keep the mode the cache had
+chmod "$(cache_mode "$inbox_file")" "$inbox_tmp"
 mv "$inbox_tmp" "$inbox_file"
 
 passed=()

@@ -3,6 +3,19 @@
 
 set -euo pipefail
 
+# Mode for a cache replaced through mktemp + mv: the old file's mode if it
+# exists (as with a plain ">"), else the umask mode. mktemp itself makes 0600.
+cache_mode() {
+    local m=""
+    if [ -e "$1" ]; then
+        m=$(stat -c %a "$1" 2>/dev/null) || m=$(stat -f %Lp "$1" 2>/dev/null) || m=""
+    fi
+    if [ -z "$m" ]; then
+        m=$(printf '%o' $((0666 & ~0$(umask))))
+    fi
+    echo "$m"
+}
+
 SCRIPT_DIR=$(dirname "$0")
 binpath=$(realpath -- "$SCRIPT_DIR")
 
@@ -97,8 +110,8 @@ EOF
         echo "Error: query_userfiles.sh failed for user $user, folder $dataset_folder" >&2
         exit 1
     fi
-    # mktemp makes the file 0600; give it the mode a plain ">" would
-    chmod "$(printf '%o' $((0666 & ~0$(umask))))" "$tmp_userfiles"
+    # mktemp makes the file 0600; keep the mode the cache had
+    chmod "$(cache_mode "$userfiles_file")" "$tmp_userfiles"
     mv "$tmp_userfiles" "$userfiles_file"
 fi
 

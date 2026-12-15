@@ -6,6 +6,20 @@
 # it works only for sda-prod for the moment, could be extended to sda-staging in the future
 
 # add a flag "-no-overwrite" to prevent overwriting existing files
+
+# Mode for a cache replaced through mktemp + mv: the old file's mode if it
+# exists (as with a plain ">"), else the umask mode. mktemp itself makes 0600.
+cache_mode() {
+    local m=""
+    if [ -e "$1" ]; then
+        m=$(stat -c %a "$1" 2>/dev/null) || m=$(stat -f %Lp "$1" 2>/dev/null) || m=""
+    fi
+    if [ -z "$m" ]; then
+        m=$(printf '%o' $((0666 & ~0$(umask))))
+    fi
+    echo "$m"
+}
+
 # arg parsing
 no_overwrite=false
 while [[ "$#" -gt 0 ]]; do
@@ -87,8 +101,8 @@ refresh_cache() {
     shift
     tmp=$(mktemp "$out.XXXXXX")
     if "$@" > "$tmp"; then
-        # mktemp makes the file 0600; give it the mode a plain ">" would
-        chmod "$(printf '%o' $((0666 & ~0$(umask))))" "$tmp"
+        # mktemp makes the file 0600; keep the mode the cache had
+        chmod "$(cache_mode "$out")" "$tmp"
         mv "$tmp" "$out"
     else
         rm -f "$tmp"
