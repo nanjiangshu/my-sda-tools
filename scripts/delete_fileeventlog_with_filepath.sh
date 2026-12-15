@@ -7,25 +7,27 @@ set -euo pipefail
 # It refuses unless exactly one file matches, shows the entry to be deleted and
 # asks for confirmation first (-y skips the question, e.g. in a batch run).
 
-usage="Usage: $0 [-y] <filepath> <event_type> [submission_user]
-  -y   do not ask for confirmation before deleting"
+usage="Usage: $0 [-y] [--] <filepath> <event_type> [submission_user]
+  -y   do not ask for confirmation before deleting
+  --   end of options (for a filepath that starts with '-')"
 assume_yes=false
-args=()
-for arg in "$@"; do
-    case $arg in
-        -y) assume_yes=true ;;
-        -*) echo "Unknown option: $arg" >&2; echo "$usage"; exit 1 ;;
-        *) args+=("$arg") ;;
+# options come first; the first other argument, or "--", ends them
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        -y) assume_yes=true; shift ;;
+        --) shift; break ;;
+        -?*) echo "Unknown option: $1" >&2; echo "$usage"; exit 1 ;;
+        *) break ;;
     esac
 done
-if [ "${#args[@]}" -lt 2 ] || [ "${#args[@]}" -gt 3 ]; then
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     echo "$usage"
     exit 1
 fi
 
-filepath=${args[0]}
-event_type=${args[1]}
-user=${args[2]:-}
+filepath=$1
+event_type=$2
+user=${3:-}
 
 namespace="sda-prod"
 service_ro="svc/postgres-cluster-ro"
@@ -81,7 +83,10 @@ else
         echo "Error: no terminal to ask for confirmation; pass -y to skip it." >&2
         exit 1
     fi
-    read -r -p "Delete this entry from $namespace? [y/N] " answer </dev/tty
+    if ! read -r -p "Delete this entry from $namespace? [y/N] " answer </dev/tty; then
+        echo "Aborted (no answer)." >&2
+        exit 1
+    fi
     if [[ "$answer" != [yY] ]]; then
         echo "Aborted."
         exit 1

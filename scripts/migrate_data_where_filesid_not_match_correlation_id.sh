@@ -94,7 +94,10 @@ else
             echo "Error: no terminal to ask for confirmation; pass -y to skip it." >&2
             exit 1
         fi
-        read -r -p "Type the target name ($target) to continue: " confirm </dev/tty
+        if ! read -r -p "Type the target name ($target) to continue: " confirm </dev/tty; then
+            echo "Aborted (no answer)." >&2
+            exit 1
+        fi
         if [ "$confirm" != "$target" ]; then
             echo "Aborted."
             exit 1

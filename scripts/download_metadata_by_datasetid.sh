@@ -14,7 +14,7 @@ Usage: $0 [-outdir OUTDIR] [-s3cmdFile FILE] dataset_id1 dataset_id2 ...
 
 s3cmdFile="s3cmd-bp-master-private.conf"
 
-if [ $# -lt 2 ]; then
+if [ $# -lt 1 ]; then
   echo "$usage"
   exit 1
 fi
@@ -29,6 +29,11 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+if [ "${#dataset_ids[@]}" -eq 0 ]; then
+  echo "Error: no dataset ID given."
+  echo "$usage"
+  exit 1
+fi
 outdir="${outdir:-.}"
 mkdir -p "$outdir"
 if [[ ! -d "$outdir" ]]; then

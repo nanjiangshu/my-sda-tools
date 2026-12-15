@@ -77,7 +77,10 @@ SQL
             echo "Error: no terminal to ask for confirmation; pass -y to skip it." >&2
             exit 1
         fi
-        read -r -p "Type the dataset id ($dataset_id) to PERMANENTLY remove all $count file(s) from it: " confirm </dev/tty
+        if ! read -r -p "Type the dataset id ($dataset_id) to PERMANENTLY remove all $count file(s) from it: " confirm </dev/tty; then
+            echo "Aborted (no answer)." >&2
+            exit 1
+        fi
         if [[ "$confirm" != "$dataset_id" ]]; then
             echo "Aborted."
             exit 1
