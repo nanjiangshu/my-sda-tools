@@ -141,6 +141,8 @@ SELECT '--- Rows to be re-keyed per table ---' AS log_message;
 
 SELECT 'file_event_log' AS table_name, count(*) FROM sda.file_event_log t JOIN id_map m ON t.file_id = m.old_id
 UNION ALL
+SELECT 'file_event_log (correlation_id = old id)', count(*) FROM sda.file_event_log t JOIN id_map m ON t.file_id = m.old_id AND t.correlation_id = m.old_id
+UNION ALL
 SELECT 'checksums', count(*) FROM sda.checksums t JOIN id_map m ON t.file_id = m.old_id
 UNION ALL
 SELECT 'file_dataset', count(*) FROM sda.file_dataset t JOIN id_map m ON t.file_id = m.old_id
@@ -155,6 +157,10 @@ SET LOCAL session_replication_role = replica;
 
 UPDATE sda.files f SET id = m.new_id FROM id_map m WHERE f.id = m.old_id;
 UPDATE sda.file_event_log t SET file_id = m.new_id FROM id_map m WHERE t.file_id = m.old_id;
+-- events of a re-keyed file that still carry the old id as correlation_id
+-- (e.g. the inbox events) would otherwise become new mismatches
+UPDATE sda.file_event_log t SET correlation_id = m.new_id FROM id_map m
+WHERE t.file_id = m.new_id AND t.correlation_id = m.old_id;
 UPDATE sda.checksums t SET file_id = m.new_id FROM id_map m WHERE t.file_id = m.old_id;
 UPDATE sda.file_dataset t SET file_id = m.new_id FROM id_map m WHERE t.file_id = m.old_id;
 UPDATE sda.file_references t SET file_id = m.new_id FROM id_map m WHERE t.file_id = m.old_id;

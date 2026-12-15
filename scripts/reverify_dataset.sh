@@ -26,13 +26,19 @@ fi
 
 echo "Number of dataset IDs to reverify: $#"
 
+body_tmp=$(mktemp)
+trap 'rm -f "$body_tmp"' EXIT
 nfailed=0
 for datasetID in "$@"; do
     echo
     echo "####### Reverify dataset $datasetID : $(date) #####"
-    status=$(curl -sS -o /dev/stderr -w '%{http_code}' -X PUT \
+    # the body goes to a temp file: "-o /dev/stderr" would truncate a
+    # redirected log on Linux
+    : > "$body_tmp"
+    status=$(curl -sS -o "$body_tmp" -w '%{http_code}' -X PUT \
         -K <(printf 'header = "Authorization: Bearer %s"\n' "$ACCESS_TOKEN") \
         "$API_HOST/dataset/verify/$datasetID")
+    cat "$body_tmp" >&2
     echo
     echo "HTTP status: $status"
     if [[ ! "$status" =~ ^2 ]]; then

@@ -80,6 +80,7 @@ for filename in "${allowed_files[@]}"; do
     # curl in a config read from a file descriptor, so `ps` does not show it.
     printf '{\n  "message": "Add plot %s at %s",\n  "content": "%s",\n  "branch": "%s"\n}\n' \
       "$filename" "$DATE_TIME" "$content" "$BRANCH" > "$body_file"
+    : > "$response_file"
     status=$(curl -sS -o "$response_file" -w '%{http_code}' -X PUT \
       -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
       -H "Content-Type: application/json" \

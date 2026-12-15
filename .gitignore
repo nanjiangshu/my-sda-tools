@@ -16,3 +16,10 @@ fileid_filepath_list.txt
 fileid_list.txt
 *.s3.txt
 *.all.txt
+# credentials and job files written by the bpctl/s3cmd helpers
+s3cmd*.conf
+config.yaml
+job.yaml
+*.redacted.yaml
+bpctl_job_*/
+*.info.conf

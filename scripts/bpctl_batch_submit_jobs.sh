@@ -281,7 +281,8 @@ EOF
         "$JOB_DIR/job.yaml" > "$JOB_DIR/job.redacted.yaml"
     # the redaction depends on bpctl's output layout; never keep a copy that
     # still holds the token
-    if grep -qF -- "$ACCESS_TOKEN" "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log"; then
+    # the pattern comes from a file descriptor, so the token is not in grep's argv
+    if grep -qF -f <(printf '%s\n' "$ACCESS_TOKEN") -- "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log"; then
         echo "[-] the token is still in job.redacted.yaml or render.log; removing the job files" >&2
         rm -f "$JOB_DIR/job.yaml" "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log"
         FAILED+=("$DATASET_FOLDER (token redaction failed)")

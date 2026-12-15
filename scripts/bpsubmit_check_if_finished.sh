@@ -87,6 +87,8 @@ refresh_cache() {
     shift
     tmp=$(mktemp "$out.XXXXXX")
     if "$@" > "$tmp"; then
+        # mktemp makes the file 0600; give it the mode a plain ">" would
+        chmod "$(printf '%o' $((0666 & ~0$(umask))))" "$tmp"
         mv "$tmp" "$out"
     else
         rm -f "$tmp"

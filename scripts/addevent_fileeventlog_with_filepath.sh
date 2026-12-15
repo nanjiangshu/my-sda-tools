@@ -25,7 +25,7 @@ psql_on() {
     local service=$1
     shift
     kubectl -n "$namespace" exec -i "$service" -c postgres -- \
-        psql -X -v ON_ERROR_STOP=1 -U postgres -d sda -tA "$@"
+        psql -X -q -v ON_ERROR_STOP=1 -U postgres -d sda -tA "$@"
 }
 
 matches=$(psql_on "$service_ro" -v p="$filepath" -v u="$user" <<'SQL'

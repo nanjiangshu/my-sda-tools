@@ -26,13 +26,19 @@ fi
 
 echo "Number of accession IDs to reverify: $#"
 
+body_tmp=$(mktemp)
+trap 'rm -f "$body_tmp"' EXIT
 nfailed=0
 for accessionID in "$@"; do
     echo
     echo "####### Reverify file $accessionID : $(date) #####"
-    status=$(curl -sS -o /dev/stderr -w '%{http_code}' -X PUT \
+    # the body goes to a temp file: "-o /dev/stderr" would truncate a
+    # redirected log on Linux
+    : > "$body_tmp"
+    status=$(curl -sS -o "$body_tmp" -w '%{http_code}' -X PUT \
         -K <(printf 'header = "Authorization: Bearer %s"\n' "$ACCESS_TOKEN") \
         "$API_HOST/file/verify/$accessionID")
+    cat "$body_tmp" >&2
     echo
     echo "HTTP status: $status"
     if [[ ! "$status" =~ ^2 ]]; then

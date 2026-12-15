@@ -102,6 +102,8 @@ if ! s3cmd -c "$HOME/.sda/s3cmd-bp-master-inbox.conf" ls -r s3://inbox > "$inbox
     echo "Error: could not list s3://inbox"
     exit 1
 fi
+# mktemp makes the file 0600; give it the mode a plain ">" would
+chmod "$(printf '%o' $((0666 & ~0$(umask))))" "$inbox_tmp"
 mv "$inbox_tmp" "$inbox_file"
 
 passed=()

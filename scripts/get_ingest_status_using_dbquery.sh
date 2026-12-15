@@ -97,6 +97,8 @@ EOF
         echo "Error: query_userfiles.sh failed for user $user, folder $dataset_folder" >&2
         exit 1
     fi
+    # mktemp makes the file 0600; give it the mode a plain ">" would
+    chmod "$(printf '%o' $((0666 & ~0$(umask))))" "$tmp_userfiles"
     mv "$tmp_userfiles" "$userfiles_file"
 fi
 

@@ -26,7 +26,7 @@ psql_on() {
     local service=$1
     shift
     kubectl -n "$namespace" exec -i "$service" -c postgres -- \
-        psql -X -v ON_ERROR_STOP=1 -U postgres -d sda -tA "$@"
+        psql -X -q -v ON_ERROR_STOP=1 -U postgres -d sda -tA "$@"
 }
 
 matches=$(psql_on "$service_ro" -v p="$filepath" -v u="$user" <<'SQL'
@@ -70,8 +70,15 @@ if [[ "$answer" != [yY] ]]; then
     exit 1
 fi
 
-psql_on "$service_rw" -v id="${entry%%|*}" <<'SQL'
+deleted=$(psql_on "$service_rw" -v id="${entry%%|*}" <<'SQL'
 DELETE FROM sda.file_event_log
 WHERE id = :'id'
 RETURNING id, file_id, event, started_at;
 SQL
+)
+# the entry was chosen on the replica; it may be gone on the primary
+if [ -z "$deleted" ]; then
+    echo "Error: entry ${entry%%|*} was not deleted (no longer exists?)" >&2
+    exit 1
+fi
+echo "Deleted: $deleted"
