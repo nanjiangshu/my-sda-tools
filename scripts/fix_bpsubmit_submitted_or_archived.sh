@@ -203,7 +203,8 @@ if [ "$no_overwrite_userfile" = true ]; then
 else
     # write to a temp file first so a failed query does not clobber the existing userfile
     tmp_userfile="$DATASET_FOLDER.userfiles.txt.tmp"
-    if ! "$binpath/query_userfiles.sh" -u "$USER_ID" -d "$DATASET_FOLDER" > "$tmp_userfile"; then
+    # the trailing "/" keeps the prefix match inside this folder (DATASET_X must not match DATASET_X2)
+    if ! "$binpath/query_userfiles.sh" -u "$USER_ID" -d "$DATASET_FOLDER/" > "$tmp_userfile"; then
         echo "Error: query_userfiles.sh failed:" >&2
         cat "$tmp_userfile" >&2
         rm -f "$tmp_userfile"

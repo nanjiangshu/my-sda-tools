@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+die() { echo "ERROR: $*" >&2; exit 1; }
+
 # ========= Default Configuration =========
 RUNDIR=$(dirname "$(realpath "$0")")
 [[ -d "$RUNDIR" ]] || die "Script directory not found: $RUNDIR"
@@ -19,7 +21,6 @@ no_cleanup=false
 uploadMode="newupload"
 
 # ========= Helpers =========
-die() { echo "ERROR: $*" >&2; exit 1; }
 
 show_help() {
     cat <<EOF
@@ -160,22 +161,28 @@ upload() {
                 link="$dir/file_${size}M_${i}.bin"
                 ln -sf "$(basename "$file")" "$link"
 
+                # rc keeps sda-cli's exit status; the group's status would
+                # otherwise be that of the rm after it
                 {
+                    rc=0
                     time -p "$SDA_CLI" -config "$S3CMDFILE" \
                         upload -encrypt-with-key "$WORKDIR/c4ghkey.pub.pem" \
                         "$link" \
-                        -targetDir "testupload-sda-cli-${size}M-${UUID_SUFFIX}"
+                        -targetDir "testupload-sda-cli-${size}M-${UUID_SUFFIX}" || rc=$?
                     rm -f "$link.c4gh"
+                    [[ $rc -eq 0 ]]
                 } >> "$log" 2>&1 || echo "ERROR uploading $link (iteration $i)" >> "$log"
 
                 rm -f "$link"
             else
                 {
+                    rc=0
                     time -p "$SDA_CLI" -config "$S3CMDFILE" \
                         upload -encrypt-with-key "$WORKDIR/c4ghkey.pub.pem" \
                         --force-overwrite "$file" \
-                        -targetDir "testupload-sda-cli-${size}M-${UUID_SUFFIX}"
+                        -targetDir "testupload-sda-cli-${size}M-${UUID_SUFFIX}" || rc=$?
                     rm -f "$file.c4gh"
+                    [[ $rc -eq 0 ]]
                 } >> "$log" 2>&1 || echo "ERROR uploading $file (iteration $i)" >> "$log"
             fi
         done
@@ -194,7 +201,7 @@ collect_report() {
 
     # --- Create info.json ---
     created_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")  # ISO 8601 UTC
-    uploaded_from=$(curl -s ifconfig.me || echo "unknown")
+    uploaded_from=$(curl -s --max-time 5 ifconfig.me || echo "unknown")
 
     cat > "$RESULT_DIR/info.json" <<EOF
 {
@@ -212,15 +219,18 @@ copy_results() {
 }
 
 clean() {
-    echo "Cleaning contents of workdir $WORKDIR ..."
-    rm -rf "${WORKDIR:?}/"*
+    # Only what this script creates in the workdir is removed, so a -workdir
+    # pointing at a directory with other content (or ".", or $HOME) is safe.
+    echo "Cleaning test data in workdir $WORKDIR ..."
+    rm -rf "${WORKDIR:?}/datasets" "${WORKDIR:?}/results" "${WORKDIR:?}/c4ghkey.pub.pem"
 
     # Trying to clean uploaded files in S3, but it's fine if it fails
-    user_id=$(grep access_key $S3CMDFILE | awk '{print $3}')
+    user_id=$(awk '$1 == "access_key" {print $3; exit}' "$S3CMDFILE" 2>/dev/null || true)
     if [[ -n "$S3CMD_MASTER_FILE" && -n "$user_id" && -n "$UUID_SUFFIX" ]]; then
         echo "Cleaning uploaded files in S3 ..."
         for size in "${RUN_SIZES[@]}"; do
-            s3cmd -c "$S3CMD_MASTER_FILE" del -r "s3://staging-inbox/$user_id/testupload-sda-cli-${size}M-${UUID_SUFFIX}/" > /dev/null 2>&1
+            s3cmd -c "$S3CMD_MASTER_FILE" del -r "s3://staging-inbox/$user_id/testupload-sda-cli-${size}M-${UUID_SUFFIX}/" > /dev/null 2>&1 \
+                || echo "Warning: could not clean s3://staging-inbox/$user_id/testupload-sda-cli-${size}M-${UUID_SUFFIX}/"
         done
     fi
 }
@@ -243,7 +253,7 @@ run() {
     else
         echo "Skipping cleanup as -no-cleanup was specified"
     fi
-    bash upload_result_to_github.sh "$OUTDIR"
+    bash "$RUNDIR/upload_result_to_github.sh" "$OUTDIR"
 }
 
 # ========= Main =========

@@ -63,6 +63,11 @@ DATE_TIME=$(date -r "$newest_file" +"%Y-%m-%d_%H-%M")
 echo "Using DATE_TIME=$DATE_TIME (from newest allowed file: $(basename "$newest_file"))"
 
 # Upload allowed files
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+body_file="$tmpdir/body.json"
+response_file="$tmpdir/response.json"
+nfailed=0
 for filename in "${allowed_files[@]}"; do
   file="$folder/$filename"
   if [[ -f "$file" ]]; then
@@ -71,18 +76,30 @@ for filename in "${allowed_files[@]}"; do
 
     echo "Uploading $filename → $path"
 
-    curl -s -X PUT \
-      -H "Authorization: token $TOKEN" \
+    # The JSON body goes through a private temp file, and the token goes to
+    # curl in a config read from a file descriptor, so `ps` does not show it.
+    printf '{\n  "message": "Add plot %s at %s",\n  "content": "%s",\n  "branch": "%s"\n}\n' \
+      "$filename" "$DATE_TIME" "$content" "$BRANCH" > "$body_file"
+    : > "$response_file"
+    status=$(curl -sS -o "$response_file" -w '%{http_code}' -X PUT \
+      -K <(printf 'header = "Authorization: token %s"\n' "$TOKEN") \
       -H "Content-Type: application/json" \
       "https://api.github.com/repos/$REPO/contents/$path" \
-      -d @- <<EOF
-{
-  "message": "Add plot $filename at $DATE_TIME",
-  "content": "$content",
-  "branch": "$BRANCH"
-}
-EOF
+      -d @"$body_file" || true)
+    if [[ "$status" =~ ^2 ]]; then
+      echo "  done (HTTP $status)"
+    else
+      echo "  Error: upload of $filename failed (HTTP ${status:-none}):" >&2
+      head -c 500 "$response_file" >&2 || true
+      echo >&2
+      nfailed=$((nfailed + 1))
+    fi
   else
     echo "Skipping missing file: $filename"
   fi
 done
+
+if [[ "$nfailed" -gt 0 ]]; then
+  echo "Error: $nfailed file(s) could not be uploaded" >&2
+  exit 1
+fi

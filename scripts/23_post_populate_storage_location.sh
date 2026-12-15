@@ -55,22 +55,23 @@ while [[ "$#" -gt 0 ]]; do
     shift
 done
 
+# The migration writes, so it must go to the read-write (primary) service.
 case $target in
     fega-staging)
         namespace="fega-staging"
-        service="svc/fega-staging-sda-postgres-ro"
+        service="svc/fega-staging-sda-postgres-rw"
         ;;
     fega-prod)
         namespace="fega-prod"
-        service="svc/fega-prod-sda-postgres-ro"
+        service="svc/fega-prod-sda-postgres-rw"
         ;;
     bp-staging)
         namespace="sda-staging"
-        service="svc/cnpg-sda-staging-ro"
+        service="svc/cnpg-sda-staging-rw"
         ;;
     bp-prod)
         namespace="sda-prod"
-        service="svc/postgres-cluster-ro"
+        service="svc/postgres-cluster-rw"
         ;;
     *)
         echo "Unknown target environment: $target"
@@ -85,7 +86,7 @@ db_version=$(kubectl -n $namespace exec $service -c $DB_CONTAINER -- psql -tA -U
 SELECT version FROM sda.dbschema_version ORDER BY version DESC LIMIT 1;
 ")
 echo "Database version: $db_version"
-if [ "$db_version" -ne 23 ]; then
+if ! [[ "$db_version" =~ ^[0-9]+$ ]] || [ "$db_version" -ne 23 ]; then
     echo "Database version is not 23. Migration cannot proceed."
     exit 1
 fi
@@ -211,8 +212,27 @@ echo "=================================================================="
 echo "STEP 3 - EXECUTE TRANSACTION"
 echo "=================================================================="
 
+if [[ "$FINAL_ACTION" == "COMMIT;" ]]; then
+    dry_run=false
+else
+    dry_run=true
+fi
+if [[ -n "${backup_location}" ]]; then
+    has_backup=true
+else
+    has_backup=false
+fi
+
+# All updates run in one transaction, so a failure in any of them rolls back
+# all of them. The locations are passed as psql variables (:'name'), which psql
+# quotes, so the values cannot break the SQL.
 kubectl -n "${namespace}" exec -i "${service}" -c "${DB_CONTAINER}" -- \
-psql -v ON_ERROR_STOP=1 -U postgres -d "${DB_NAME}" <<EOF
+psql -v ON_ERROR_STOP=1 -U postgres -d "${DB_NAME}" \
+    -v inbox_location="${inbox_location}" \
+    -v archive_location="${archive_location}" \
+    -v backup_location="${backup_location}" \
+    -v has_backup="${has_backup}" \
+    -v dry_run="${dry_run}" <<'EOF'
 
 BEGIN;
 
@@ -234,28 +254,22 @@ WHERE archive_location IS NULL
 -- ================================================================
 
 UPDATE sda.files
-SET submission_location = '${inbox_location}'
+SET submission_location = :'inbox_location'
 WHERE submission_location IS NULL;
-
-SELECT COUNT(*) AS updated_submission_locations
-FROM sda.files
-WHERE submission_location = '${inbox_location}';
 
 -- ================================================================
 -- Populate archive_location
 -- ================================================================
 
 UPDATE sda.files
-SET archive_location = '${archive_location}'
+SET archive_location = :'archive_location'
 WHERE archive_file_path != ''
   AND archive_location IS NULL;
 
-SELECT COUNT(*) AS updated_archive_locations
-FROM sda.files
-WHERE archive_location = '${archive_location}';
-
+\if :has_backup
 -- ================================================================
--- Populate backup_path
+-- Populate backup_path and backup_location (only when a backup
+-- bucket was given; otherwise no backup copy is recorded)
 -- ================================================================
 
 UPDATE sda.files
@@ -263,12 +277,22 @@ SET backup_path = archive_file_path
 WHERE archive_file_path != ''
   AND backup_path IS NULL;
 
-SELECT COUNT(*) AS updated_backup_paths
-FROM sda.files
-WHERE backup_path IS NOT NULL;
+UPDATE sda.files
+SET backup_location = :'backup_location'
+WHERE backup_path != ''
+  AND backup_location IS NULL;
+\else
+SELECT 'No backup location given: backup_path and backup_location are left unchanged' AS log_message;
+\endif
 
--- Execute final action choice determined by your prompt selection
-$FINAL_ACTION
+-- The "UPDATE n" lines above are the number of rows changed by this run.
+
+\if :dry_run
+SELECT 'DRY-RUN: rolling back' AS log_message;
+ROLLBACK;
+\else
+COMMIT;
+\endif
 
 EOF
 
@@ -276,37 +300,10 @@ echo
 echo "=================================================================="
 echo "STEP 4 - MANUAL VALIDATION PAUSE"
 echo "=================================================================="
-echo "The main migration transaction block has completed executing."
+echo "The migration transaction block has completed executing."
 echo "Review the log messages printed above to verify accuracy."
 echo
 pause
-
-if [[ -n "${backup_location}" ]]; then
-
-echo "=================================================================="
-echo "STEP 4.5 - POPULATING OPTIONAL BACKUP STORAGE LOCATION"
-echo "=================================================================="
-
-kubectl -n "${namespace}" exec -i "${service}" -c "${DB_CONTAINER}" -- \
-psql -v ON_ERROR_STOP=1 -U postgres -d "${DB_NAME}" <<EOF
-
-BEGIN;
-
-UPDATE sda.files
-SET backup_location = '${backup_location}'
-WHERE backup_path != ''
-  AND backup_location IS NULL;
-
-SELECT COUNT(*) AS updated_backup_locations
-FROM sda.files
-WHERE backup_location = '${backup_location}';
-
--- Matches the same execution scope chosen in the main prompt
-$FINAL_ACTION
-
-EOF
-
-fi
 
 echo "=================================================================="
 echo "STEP 5 - FINAL VERIFICATION"

@@ -6,6 +6,7 @@ LOCAL_BACKUP_DIR="./local_backup_landing_page"
 S3_CONFIG="s3cmd-bp-master-metadata.conf"
 DRY_RUN=false
 KEYFILE=""
+FAILED=0
 
 # --- Functions ---
 
@@ -48,8 +49,8 @@ validate_env() {
 
 setup_secrets() {
     echo "Retrieving secrets from Vault..."
-    RAND_ID=$((RANDOM % 10000))
-    KEYFILE="c4gh.sec.${RAND_ID}.pem"
+    # private temp file (mode 0600), removed by cleanup on exit
+    KEYFILE=$(umask 077 && mktemp "${TMPDIR:-/tmp}/c4gh.sec.XXXXXX")
 
     # Attempt to retrieve key and password
     if ! vault kv get -field=private_key bp-secrets/crypt4gh > "$KEYFILE" 2>/dev/null; then
@@ -57,7 +58,8 @@ setup_secrets() {
         exit 1
     fi
 
-    export C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh 2>/dev/null)
+    C4GH_PASSPHRASE=$(vault kv get -field=password bp-secrets/crypt4gh 2>/dev/null || true)
+    export C4GH_PASSPHRASE
 
     if [[ -z "$C4GH_PASSPHRASE" ]]; then
         echo "Error: Could not retrieve passphrase."
@@ -101,8 +103,15 @@ main_process() {
         else
             mkdir -p "$local_dir"
             
-            # 1. Download
-            s3cmd -c "$S3_CONFIG" get "$s3_path" "$local_file" --force > /dev/null
+            # 1. Download. Remove any copy left by an earlier run first, so a
+            #    failed download can never cause a stale file to be decrypted
+            #    and uploaded.
+            rm -f "$local_file" "$decrypted_local_file"
+            if ! s3cmd -c "$S3_CONFIG" get "$s3_path" "$local_file" --force > /dev/null; then
+                echo "❌ Download failed for $s3_path; skipping"
+                FAILED=$((FAILED + 1))
+                continue
+            fi
 
             # 2. Decrypt
             echo "Decrypting..."
@@ -110,16 +119,30 @@ main_process() {
                 # 3. Upload Decrypted
                 if [ ! -f "$decrypted_local_file" ]; then
                     echo "❌ Decrypted file not found: $decrypted_local_file"
+                    FAILED=$((FAILED + 1))
                     continue
                 fi
                 echo "Uploading decrypted version..."
-                s3cmd -c "$S3_CONFIG" put "$decrypted_local_file" "$decrypted_s3_path"
-                
-                # 4. Remove Encrypted
+                if ! s3cmd -c "$S3_CONFIG" put "$decrypted_local_file" "$decrypted_s3_path"; then
+                    echo "❌ Upload failed for $decrypted_s3_path; keeping the encrypted original"
+                    FAILED=$((FAILED + 1))
+                    continue
+                fi
+                if ! s3cmd -c "$S3_CONFIG" info "$decrypted_s3_path" > /dev/null 2>&1; then
+                    echo "❌ Uploaded object not found: $decrypted_s3_path; keeping the encrypted original"
+                    FAILED=$((FAILED + 1))
+                    continue
+                fi
+
+                # 4. Remove Encrypted (only after the decrypted copy is confirmed in S3)
                 echo "Removing encrypted file from S3..."
-                s3cmd -c "$S3_CONFIG" rm "$s3_path"
+                if ! s3cmd -c "$S3_CONFIG" rm "$s3_path"; then
+                    echo "❌ Could not remove $s3_path"
+                    FAILED=$((FAILED + 1))
+                fi
             else
                 echo "❌ Decryption failed for $local_file"
+                FAILED=$((FAILED + 1))
             fi
         fi
     done
@@ -151,4 +174,8 @@ setup_secrets
 main_process
 
 echo "---------------------------------------------------"
+if [[ "$FAILED" -gt 0 ]]; then
+    echo "Task finished with $FAILED failure(s); the encrypted originals of failed files were kept."
+    exit 1
+fi
 echo "Task Complete."

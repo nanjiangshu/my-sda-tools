@@ -6,6 +6,22 @@
 # it works only for sda-prod for the moment, could be extended to sda-staging in the future
 
 # add a flag "-no-overwrite" to prevent overwriting existing files
+
+# Mode for a cache replaced through mktemp + mv: the old file's mode if it
+# exists (as with a plain ">"), else the umask mode. mktemp itself makes 0600.
+# stat -L reads the target of a symlink, not the link (777 on Linux), and
+# the mode is capped at 0666: no execute, setuid/setgid or sticky bits.
+cache_mode() {
+    local m=""
+    if [ -e "$1" ]; then
+        m=$(stat -L -c %a "$1" 2>/dev/null) || m=$(stat -L -f %Lp "$1" 2>/dev/null) || m=""
+    fi
+    case "$m" in
+        ''|*[!0-7]*) m=$(printf '%o' $((0666 & ~0$(umask)))) ;;
+    esac
+    printf '%o\n' $((0$m & 0666))
+}
+
 # arg parsing
 no_overwrite=false
 while [[ "$#" -gt 0 ]]; do
@@ -78,14 +94,33 @@ fi
 echo -e "DATASET_TYPE:\t$DATASET_TYPE"
 
 
+# Run a command into a cache file: the output goes to a temp file that replaces
+# the cache only when the command succeeds, so a failure never leaves an empty
+# or truncated cache that later runs (-no-overwrite) would reuse.
+# Usage: refresh_cache <outfile> <command> [args...]
+refresh_cache() {
+    local out="$1" tmp
+    shift
+    tmp=$(mktemp "$out.XXXXXX")
+    if "$@" > "$tmp"; then
+        # mktemp makes the file 0600; keep the mode the cache had
+        chmod "$(cache_mode "$out")" "$tmp"
+        mv "$tmp" "$out"
+    else
+        rm -f "$tmp"
+        echo -e "\e[31mError: '$*' failed; $out was not updated\e[0m" >&2
+        exit 1
+    fi
+}
+
 # check if all files are mapped to the dataset, run command only when no_overwrite is false or the mapped file is empty
 if [[ "$no_overwrite" = false || ! -s "$DATASET_FOLDER.mapped_stableids.txt" ]]; then
-    bash $binpath/get_file_stableids_from_datasetid.sh $DATASET_ID -target bp-prod > $DATASET_FOLDER.mapped_stableids.txt
+    refresh_cache "$DATASET_FOLDER.mapped_stableids.txt" bash "$binpath/get_file_stableids_from_datasetid.sh" "$DATASET_ID" -target bp-prod
 fi
 
 mkdir -p data
 if [[ "$no_overwrite" = false || ! -s "data/${DATASET_FOLDER}-stableIDs.txt" ]]; then
-    bash $binpath/get_stableid_filepath_list.sh $DATASET_FOLDER > data/${DATASET_FOLDER}-stableIDs.txt
+    refresh_cache "data/${DATASET_FOLDER}-stableIDs.txt" bash "$binpath/get_stableid_filepath_list.sh" "$DATASET_FOLDER"
 fi
 
 numFileTotal=$(cat data/${DATASET_FOLDER}-stableIDs.txt | wc -l)
@@ -100,7 +135,8 @@ numFileInbox=$(cat $DATASET_FOLDER.filelist.txt | wc -l)
 numMapped=$(cat $DATASET_FOLDER.mapped_stableids.txt | wc -l)
 
 # check if all files are synced
-s3cmd -c $S3CMD_CONFIG_SYNC ls -r s3://csc-sync-replacement.1/$DATASET_FOLDER > $DATASET_FOLDER.syncedfile.txt
+# the trailing "/" keeps the listing inside this folder (not DATASET_FOLDER2...)
+refresh_cache "$DATASET_FOLDER.syncedfile.txt" s3cmd -c "$S3CMD_CONFIG_SYNC" ls -r "s3://csc-sync-replacement.1/$DATASET_FOLDER/"
 numSynced=$(cat $DATASET_FOLDER.syncedfile.txt | wc -l)
 
 echo -e "NumFileTotal:\t$numFileTotal"
@@ -109,16 +145,16 @@ echo -e "NumMapped:\t$numMapped"
 echo -e "NumSynced:\t$numSynced"
 
 # check if mapped stable ids are the same as those in the file ${DATASET_FOLDER}-stableIDs.txt
-suffix=$RANDOM
-cat $DATASET_FOLDER.mapped_stableids.txt | sort -u > /tmp/check_bp_map_1_$suffix.txt
-awk '{print $1}' data/${DATASET_FOLDER}-stableIDs.txt | sort -u > /tmp/check_bp_map_2_$suffix.txt
+map_tmpdir=$(mktemp -d)
+trap 'rm -rf "$map_tmpdir"' EXIT
+sort -u "$DATASET_FOLDER.mapped_stableids.txt" > "$map_tmpdir/map_1.txt"
+awk '{print $1}' "data/${DATASET_FOLDER}-stableIDs.txt" | sort -u > "$map_tmpdir/map_2.txt"
 
-if ! diff -q /tmp/check_bp_map_1_$suffix.txt /tmp/check_bp_map_2_$suffix.txt  > /dev/null; then
+if ! diff -q "$map_tmpdir/map_1.txt" "$map_tmpdir/map_2.txt" > /dev/null; then
     # show in red color
     echo -e "\e[31mstable ids in $DATASET_FOLDER.mapped_stableids.txt and ${DATASET_FOLDER}-stableIDs.txt differ\e[0m"
 fi
 
-rm -f /tmp/check_bp_map_[12]_$suffix.txt
 
 # check private files in the private bucket
 

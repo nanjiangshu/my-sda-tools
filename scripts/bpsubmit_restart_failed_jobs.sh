@@ -16,7 +16,7 @@ usage() {
     echo "  -y  Do not ask for confirmation"
     echo ""
     echo "For every job id (dataset-0a59c13) the script:"
-    echo "  1. cd into DATASET_0A59C13 and sources DATASET_0A59C13.info.conf"
+    echo "  1. cd into DATASET_0A59C13 and checks that DATASET_0A59C13.info.conf exists"
     echo "  2. deletes the job if it exists and is Failed"
     echo "  3. sets CLIENT_ACCESS_TOKEN in DATASET_0A59C13.yaml to \$ACCESS_TOKEN (taken from the environment)"
     echo "  4. kubectl apply --server-side -f DATASET_0A59C13.yaml"
@@ -97,8 +97,8 @@ process_job() {
     [[ -f "$info" ]] || { echo "[!] Missing $dir/$info"; return 1; }
     [[ -f "$yaml" ]] || { echo "[!] Missing $dir/$yaml"; return 1; }
 
-    # shellcheck disable=SC1090
-    source "$info"
+    # info.conf is only checked to exist: none of its variables is needed here,
+    # and sourcing it would run whatever it contains.
 
     # Delete the job only if it exists and has failed
     local failed
@@ -123,7 +123,7 @@ process_job() {
 
 for jobid in "${JOBS[@]}"; do
     echo "=== $jobid ==="
-    # Run in a subshell so sourced variables and cd do not leak between datasets
+    # Run in a subshell so the cd does not leak between datasets
     if ( process_job "$jobid" ); then
         OK+=("$jobid")
     else

@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import os
+import re
 import sys
 import subprocess
 import importlib
@@ -38,6 +39,11 @@ def get_dataset_id():
         print(f"❌ ERROR: Could not read dataset ID: {e}")
         sys.exit(1)
 
+def to_at_form(user_id):
+    """Turns '<id>_lifescience-ri.eu' into '<id>@lifescience-ri.eu' (only the domain suffix's '_')."""
+    return re.sub(r'_(lifescience-ri\.eu|elixir-europe\.org)$', r'@\1', user_id)
+
+
 def get_user_id():
     """Fetches the user ID from ../inbox-all.s3.txt, or if that fails, from the environment variable USER_ID."""
     dataset_folder = os.getenv("DATASET_FOLDER")
@@ -45,31 +51,35 @@ def get_user_id():
         print("❌ ERROR: DATASET_FOLDER environment variable is not set.")
         sys.exit(1)
     inbox_file = '../inbox-all.s3.txt'
-    #  grep  $DATASET_FOLDER  inbox-all.s3.txt | awk '{print $NF}' | awk -F'/' '{print $4}' | sort | uniq -c
-    # if the above command has more than two lines, it means there are multiple users for this dataset, which is an error. If it has exactly one line, we can extract the user ID from it. If it has zero lines, we fall back to the environment variable.
+    # A listing line ends with s3://<bucket>/<user>/<DATASET_FOLDER>/... The
+    # folder is compared exactly (DATASET_X must not match DATASET_X2). More than
+    # one user for the folder is an error; no match falls back to $USER_ID.
+    users = set()
     try:
-        cmd = f"grep {dataset_folder} {inbox_file} | awk '{{print $NF}}' | awk -F'/' '{{print $4}}' | sort | uniq -c"
-        result = subprocess.check_output(cmd, shell=True, text=True).strip()
-        lines = result.splitlines()
-        if len(lines) > 1:
-            print(f"❌ ERROR: Multiple users found for dataset folder '{dataset_folder}' in {inbox_file}:")
-            print(result)
-            sys.exit(1)
-        elif len(lines) == 1:
-            user_id = lines[0].split()[-1]
-            # replace underscores with @ in the user ID
-            user_id = user_id.replace('_', '@')
-            return user_id
-    except subprocess.CalledProcessError:
-        print(f"⚠️ WARNING: Could not find user ID for dataset folder '{dataset_folder}' in {inbox_file}. Falling back to USER_ID environment variable.")   
+        with open(inbox_file, encoding="utf-8") as fh:
+            for line in fh:
+                fields = line.split()
+                if not fields:
+                    continue
+                parts = fields[-1].split('/')
+                if len(parts) >= 5 and parts[4] == dataset_folder:
+                    users.add(parts[3])
+    except OSError as e:
+        print(f"⚠️ WARNING: Could not read {inbox_file}: {e}. Falling back to USER_ID environment variable.")
+    if len(users) > 1:
+        print(f"❌ ERROR: Multiple users found for dataset folder '{dataset_folder}' in {inbox_file}:")
+        for u in sorted(users):
+            print(f"   {u}")
+        sys.exit(1)
+    if len(users) == 1:
+        return to_at_form(users.pop())
+    print(f"⚠️ WARNING: Could not find user ID for dataset folder '{dataset_folder}' in {inbox_file}. Falling back to USER_ID environment variable.")
 
     user_id = os.getenv("USER_ID")
     if not user_id:
         print("❌ ERROR: USER_ID environment variable is not set.")
         sys.exit(1)
-    # replace underscores with @ in the user ID
-    user_id = user_id.replace('_', '@')
-    return user_id
+    return to_at_form(user_id)
 
 
 def get_vault_password():
@@ -160,7 +170,10 @@ def generate_config():
 
     # 4. Write the final config
     try:
-        with open(OUTPUT_FILE, 'w') as f:
+        # the config holds the access token and the mail password: owner-only (0600)
+        fd = os.open(OUTPUT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(OUTPUT_FILE, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             yaml.dump(config_data, f, default_flow_style=False, sort_keys=False, width=float('inf'))
             print(f"✅ Successfully generated: {OUTPUT_FILE}")
     except PermissionError:

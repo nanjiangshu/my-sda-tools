@@ -262,21 +262,36 @@ for DATASET_FOLDER in "${FOLDERS[@]}"; do
         FAILED+=("$DATASET_FOLDER (mkdir failed)")
         continue
     fi
-    cat > "$JOB_DIR/config.yaml" <<EOF
+    # config.yaml and job.yaml hold the token: created owner-only (umask 077)
+    (umask 077 && cat > "$JOB_DIR/config.yaml") <<EOF
 USER_ID: "$USER_ID"
 DATASET_ID: "$DATASET_ID"
 DATASET_FOLDER: "$DATASET_FOLDER"
 CLIENT_ACCESS_TOKEN: "$ACCESS_TOKEN"
 EOF
-    if ! (cd "$JOB_DIR" && "$BPCTL" render -c config.yaml -o job.yaml) > "$JOB_DIR/render.log" 2>&1; then
+    if ! (umask 077 && cd "$JOB_DIR" && "$BPCTL" render -c config.yaml -o job.yaml) > "$JOB_DIR/render.log" 2>&1; then
         echo "[-] bpctl render failed, see $JOB_DIR/render.log" >&2
-        rm -f "$JOB_DIR/config.yaml"
+        # a partly written job.yaml can hold the token too
+        rm -f "$JOB_DIR/config.yaml" "$JOB_DIR/job.yaml"
         FAILED+=("$DATASET_FOLDER (render failed)")
         continue
     fi
     rm -f "$JOB_DIR/config.yaml"
+    redact_rc=0
     awk '/name: CLIENT_ACCESS_TOKEN/ {print; getline; sub(/value:.*/, "value: <redacted>")} {print}' \
-        "$JOB_DIR/job.yaml" > "$JOB_DIR/job.redacted.yaml"
+        "$JOB_DIR/job.yaml" > "$JOB_DIR/job.redacted.yaml" || redact_rc=$?
+    # the redaction depends on bpctl's output layout; never keep a copy that
+    # still holds the token. The pattern comes from a file descriptor, so the
+    # token is not in grep's argv. grep exits 1 only when the token is not
+    # found; a read error (2) or a failed redaction is treated as a leak.
+    grep_rc=0
+    grep -qF -f <(printf '%s\n' "$ACCESS_TOKEN") -- "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log" || grep_rc=$?
+    if [[ "$redact_rc" -ne 0 || "$grep_rc" -ne 1 ]]; then
+        echo "[-] the token is still in job.redacted.yaml or render.log, or they could not be checked; removing the job files" >&2
+        rm -f "$JOB_DIR/job.yaml" "$JOB_DIR/job.redacted.yaml" "$JOB_DIR/render.log"
+        FAILED+=("$DATASET_FOLDER (token redaction failed)")
+        continue
+    fi
     printf 'USER_ID=%s\nDATASET_ID=%s\nDATASET_FOLDER=%s\nJOB_NAME=%s\nNAMESPACE=%s\n' \
         "$USER_ID" "$DATASET_ID" "$DATASET_FOLDER" "$JOB_NAME" "$NAMESPACE" > "$JOB_DIR/job.info"
     printf '%s\n' "$states" > "$JOB_DIR/file_states_before.txt"
