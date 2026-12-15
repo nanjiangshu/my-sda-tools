@@ -9,15 +9,17 @@
 
 # Mode for a cache replaced through mktemp + mv: the old file's mode if it
 # exists (as with a plain ">"), else the umask mode. mktemp itself makes 0600.
+# stat -L reads the target of a symlink, not the link (777 on Linux), and
+# the mode is capped at 0666: no execute, setuid/setgid or sticky bits.
 cache_mode() {
     local m=""
     if [ -e "$1" ]; then
-        m=$(stat -c %a "$1" 2>/dev/null) || m=$(stat -f %Lp "$1" 2>/dev/null) || m=""
+        m=$(stat -L -c %a "$1" 2>/dev/null) || m=$(stat -L -f %Lp "$1" 2>/dev/null) || m=""
     fi
-    if [ -z "$m" ]; then
-        m=$(printf '%o' $((0666 & ~0$(umask))))
-    fi
-    echo "$m"
+    case "$m" in
+        ''|*[!0-7]*) m=$(printf '%o' $((0666 & ~0$(umask)))) ;;
+    esac
+    printf '%o\n' $((0$m & 0666))
 }
 
 # arg parsing
