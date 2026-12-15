@@ -19,11 +19,19 @@
 #      Landing pages are optional (the sda-bpctl validator does not require
 #      them): a clinical dataset without any LANDING_PAGE files is COMPLETE,
 #      with the note "no landing page (optional)".
+#   4. for every dataset: the PRIVATE folder is in the private metadata bucket
+#      (default s3://metadata-2024-01/<user>/<accession>/<folder>/PRIVATE/),
+#      where the sda-bpctl validator moves it, and holds rems + organisation
+#      (+ datacite), or DAC + submission for v1 submissions. A PRIVATE file
+#      left in the inbox is only a warning when a file with the same name was
+#      moved; otherwise the dataset is INCOMPLETE. bpctl never ingests PRIVATE
+#      files, so this is checked in the buckets only. Use -no-private to skip.
 #
 # A dataset is clinical when the folder name is not of the form
 # DATASET_<7 hex digits>, or when it has LANDING_PAGE files.
 #
-# Requirements: kubectl access to the target cluster, s3cmd configs in ~/.sda,
+# Requirements: kubectl access to the target cluster, s3cmd configs in ~/.sda
+# (inbox, metadata and private),
 # and a vault login (to decrypt image.xml, via retrieve_c4ghfile_using_fileid.sh).
 #
 # Database queries always filter on submission_user so that they use the
@@ -49,6 +57,9 @@ inbox_buckets="inbox inbox-2024-01"
 S3CMD_CONFIG_INBOX="${S3CMD_CONFIG_INBOX:-$HOME/.sda/s3cmd-bp-master-inbox.conf}"
 S3CMD_CONFIG_METADATA="${S3CMD_CONFIG_METADATA:-$HOME/.sda/s3cmd-bp-master-metadata.conf}"
 METADATA_BUCKET="public-metadata"
+S3CMD_CONFIG_PRIVATE="${S3CMD_CONFIG_PRIVATE:-$HOME/.sda/s3cmd-bp-master-private.conf}"
+private_bucket="metadata-2024-01"
+check_private=true
 
 usage="Usage: $0 [OPTIONS] <DATASET_FOLDER|DATASET_ACCESSION> [...]
 
@@ -63,6 +74,9 @@ Options:
   -db-service <svc>      postgres service to query (default: the target's -ro service)
   -db-retries <n>        retries when a query is cancelled by a recovery conflict
                          (default: $db_retries)
+  -private-bucket <b>    bucket the validator moves PRIVATE folders to
+                         (default: $private_bucket)
+  -no-private            do not check the PRIVATE metadata
   -reuse                 reuse an image.xml already downloaded into the output
                          directory instead of fetching it from the archive again
   -skip-complete         skip datasets that are COMPLETE in <outdir>/summary.tsv
@@ -87,6 +101,8 @@ while [[ $# -gt 0 ]]; do
         -db-service) db_service="$2"; shift 2 ;;
         -db-retries) db_retries="$2"; shift 2 ;;
         -inbox-buckets) inbox_buckets="$2"; shift 2 ;;
+        -private-bucket) private_bucket="$2"; shift 2 ;;
+        -no-private) check_private=false; shift ;;
         -reuse) reuse=true; shift ;;
         -skip-complete) skip_complete=true; shift ;;
         -h|--help) echo "$usage"; exit 0 ;;
@@ -131,7 +147,9 @@ case $target in
 esac
 [[ -n "$db_service" ]] && service="$db_service"
 
-for conf in "$S3CMD_CONFIG_INBOX" "$S3CMD_CONFIG_METADATA"; do
+confs=("$S3CMD_CONFIG_INBOX" "$S3CMD_CONFIG_METADATA")
+[[ "$check_private" == true ]] && confs+=("$S3CMD_CONFIG_PRIVATE")
+for conf in "${confs[@]}"; do
     if [[ ! -f "$conf" ]]; then
         echo "Error: s3cmd config $conf not found" >&2
         exit 1
@@ -145,6 +163,19 @@ else
 fi
 
 mkdir -p "$outdir"
+
+# The PRIVATE folders the validator moved, as keys relative to the bucket
+# (<user>/<accession>/<folder>/PRIVATE/<file>). The bucket is small, so it is
+# listed once for all datasets.
+private_keys="$outdir/private_bucket_keys.txt"
+if [[ "$check_private" == true ]]; then
+    if ! s3cmd -c "$S3CMD_CONFIG_PRIVATE" ls -r "s3://$private_bucket/" > "$outdir/private_bucket.raw" 2> "$outdir/private_bucket.err"; then
+        echo "Error: could not list s3://$private_bucket/: $(head -2 "$outdir/private_bucket.err")" >&2
+        exit 1
+    fi
+    awk -v p="s3://$private_bucket/" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' "$outdir/private_bucket.raw" \
+        | grep '/PRIVATE/[^/]*$' | sort -u > "$private_keys" || true
+fi
 
 # Run a read-only SQL query given on stdin. Extra arguments are passed to psql,
 # e.g. -v folder=X, so values are quoted by psql (:'folder') and not by us.
@@ -253,14 +284,21 @@ SQL
 
 summary_file="$outdir/summary.tsv"
 prev_summary=""
+prev_ignored=false
 if [[ "$skip_complete" == true && -s "$summary_file" ]]; then
     prev_summary="$summary_file.prev"
     cp -f "$summary_file" "$prev_summary"
 fi
-printf 'input\tfolder\taccession\tuser\ttype\tn_expected\tn_mapped\tn_missing_in_db\tn_not_mapped\tn_landing_page\tn_landing_page_moved\tn_landing_page_left_in_inbox\tverdict\tnote\n' > "$summary_file"
+summary_header=$'input\tfolder\taccession\tuser\ttype\tn_expected\tn_mapped\tn_missing_in_db\tn_not_mapped\tn_landing_page\tn_landing_page_moved\tn_landing_page_left_in_inbox\tn_private\tn_private_left_in_inbox\tverdict\tnote'
+if [[ -n "$prev_summary" && "$(head -1 "$prev_summary")" != "$summary_header" ]]; then
+    echo "${YELLOW}Note: $prev_summary has other columns (made by an older version of this script); nothing is skipped${NC}"
+    prev_summary=""
+    prev_ignored=true
+fi
+printf '%s\n' "$summary_header" > "$summary_file"
 
 write_summary() {
-    # input folder accession user type n_expected n_mapped n_missing n_not_mapped lp lp_moved lp_left verdict note
+    # input folder accession user type n_expected n_mapped n_missing n_not_mapped lp lp_moved lp_left private private_left verdict note
     local IFS=$'\t'
     echo "$*" >> "$summary_file"
 }
@@ -270,7 +308,8 @@ write_summary() {
 previous_complete_rows() {
     [[ -n "$prev_summary" ]] || return 1
     awk -F'\t' -v inp="$1" '
-        NR > 1 && $1 == inp { rows = rows $0 "\n"; n++; if ($13 != "COMPLETE") bad = 1 }
+        NR == 1 { for (i = 1; i <= NF; i++) if ($i == "verdict") vc = i; next }
+        $1 == inp { rows = rows $0 "\n"; n++; if ($vc != "COMPLETE") bad = 1 }
         END { if (n == 0 || bad) exit 1; printf "%s", rows }' "$prev_summary"
 }
 
@@ -317,12 +356,12 @@ check_folder() {
 
     if ! query_folder_files "$folder" > "$db" 2> "$dir/db_error.txt"; then
         echo "${RED}  Error: database query failed: $(grep -v "recovery conflict, retry" "$dir/db_error.txt" | head -3)${NC}"
-        write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
+        write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
         return
     fi
     if [[ ! -s "$db" ]]; then
         echo "${RED}  No files found in the database for $folder${NC}"
-        write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "NOT_FOUND" "no files in database"
+        write_summary "$input" "$folder" "$accession" "" "" "" "" "" "" "" "" "" "" "" "NOT_FOUND" "no files in database"
         return
     fi
 
@@ -336,7 +375,7 @@ check_folder() {
             local users
             users=$(awk -F'|' '{print $2}' "$db" | sort -u | paste -sd, -)
             echo "${RED}  No file of $folder is mapped to any dataset (users: $users)${NC}"
-            write_summary "$input" "$folder" "" "$users" "" "" "0" "" "" "" "" "" "NOT_MAPPED" "no file mapped to a dataset"
+            write_summary "$input" "$folder" "" "$users" "" "" "0" "" "" "" "" "" "" "" "NOT_MAPPED" "no file mapped to a dataset"
             return
         elif [[ "$n_acc" -gt 1 ]]; then
             echo "${YELLOW}  Files of $folder are mapped to several datasets: $(echo $accessions); checking each${NC}"
@@ -383,7 +422,7 @@ check_folder() {
         [[ -z "$xml_id" ]] && xml_id=$(awk -F'|' '$1 == "METADATA/image.xml.c4gh" {print $2}' "$dir/user_files.txt" | tail -1)
         if [[ -z "$xml_id" ]]; then
             echo "${RED}  METADATA/image.xml is not in the database${NC}"
-            write_summary "$input" "$folder" "$accession" "$user" "$type" "" "" "" "" "" "" "" "INCOMPLETE" "image.xml not in database"
+            write_summary "$input" "$folder" "$accession" "$user" "$type" "" "" "" "" "" "" "" "" "" "INCOMPLETE" "image.xml not in database"
             return
         fi
         echo "  fetching image.xml ($xml_id) from the archive"
@@ -391,7 +430,7 @@ check_folder() {
         if ! bash "$SCRIPT_DIR/retrieve_c4ghfile_using_fileid.sh" -outdir "$dir/archive" "$xml_id" > "$dir/retrieve_image_xml.log" 2>&1 \
             || [[ ! -s "$dir/archive/$xml_id" ]]; then
             echo "${RED}  Error: could not fetch or decrypt image.xml, see $dir/retrieve_image_xml.log${NC}"
-            write_summary "$input" "$folder" "$accession" "$user" "$type" "" "" "" "" "" "" "" "ERROR" "could not fetch image.xml"
+            write_summary "$input" "$folder" "$accession" "$user" "$type" "" "" "" "" "" "" "" "" "" "ERROR" "could not fetch image.xml"
             return
         fi
         mv "$dir/archive/$xml_id" "$xml"
@@ -535,26 +574,94 @@ check_folder() {
         if [[ "$n_left_problem" -gt 0 ]]; then lp_ok=false; lp_note="${lp_note:+$lp_note; }$n_left_problem landing page file(s) left in inbox without a same-size moved copy"; fi
     fi
 
-    local verdict="COMPLETE" note=""
+    # --- PRIVATE metadata (all datasets) ---
+    # The validator requires a PRIVATE folder with rems + organisation
+    # (+ datacite), or DAC + submission for v1 submissions, and moves it to
+    # s3://<private bucket>/<user>/<accession>/<folder>/PRIVATE/, deleting it
+    # from the inbox. bpctl never ingests PRIVATE files, so they are not in
+    # sda.file_dataset and are checked in the bucket only.
+    local n_priv="" n_priv_left="" priv_ok=true priv_note="" priv_warn=""
+    if [[ "$check_private" == true ]]; then
+        local user_us="${user//@/_}" ppref names
+        ppref="$user_us/$accession/$folder/PRIVATE/"
+        awk -v p="$ppref" 'index($0, p) == 1 { print substr($0, length(p) + 1) }' "$private_keys" > "$dir/private_moved.txt"
+        awk -F/ -v u="$user_us" -v a="$accession" -v f="$folder" '$1 == u && $2 != a && $3 == f { print $2 }' "$private_keys" \
+            | sort -u > "$dir/private_other_accessions.txt"
+        : > "$dir/private_left_in_inbox.txt"
+        local pbucket
+        for pbucket in $inbox_buckets; do
+            s3cmd -c "$S3CMD_CONFIG_INBOX" ls -r "s3://$pbucket/$user_us/$folder/PRIVATE/" < /dev/null 2>/dev/null \
+                | awk '$NF ~ /^s3:\/\// { print $NF }' >> "$dir/private_left_in_inbox.txt" || true
+        done
+        n_priv=$(wc -l < "$dir/private_moved.txt" | tr -d ' ')
+        n_priv_left=$(wc -l < "$dir/private_left_in_inbox.txt" | tr -d ' ')
+        # file names without extension, lower case, sorted, joined with "+"
+        names=$(sed -E 's/\.c4gh$//; s/\.xml$//' "$dir/private_moved.txt" | tr 'A-Z' 'a-z' | sort -u | paste -sd+ -)
+
+        echo "  PRIVATE files: $n_priv in s3://$private_bucket/$ppref${names:+ ($names)}"
+        if [[ "$n_priv" -eq 0 ]]; then
+            priv_ok=false; priv_note="PRIVATE not in $private_bucket"
+            if [[ -s "$dir/private_other_accessions.txt" ]]; then
+                priv_note="$priv_note (found under $(paste -sd, - < "$dir/private_other_accessions.txt"))"
+            fi
+            echo "${RED}  $priv_note${NC}"
+        else
+            case "$names" in
+                organisation+rems|datacite+organisation+rems|dac+submission) ;;
+                *) priv_ok=false; priv_note="unexpected PRIVATE files: $names"
+                   echo "${RED}  $priv_note (expected rems+organisation[+datacite], or DAC+submission)${NC}" ;;
+            esac
+            if [[ -s "$dir/private_other_accessions.txt" ]]; then
+                echo "${YELLOW}  note: PRIVATE of $folder is also under $(paste -sd, - < "$dir/private_other_accessions.txt")${NC}"
+            fi
+        fi
+
+        # left-overs in the inbox: harmless if the file was moved (same name),
+        # otherwise it was never moved
+        local purl pname n_pl_moved=0 n_pl_not_moved=0
+        : > "$dir/private_left_in_inbox_not_moved.txt"
+        while IFS= read -r purl; do
+            [[ -z "$purl" ]] && continue
+            pname="${purl##*/}"
+            if grep -qxF "$pname" "$dir/private_moved.txt"; then
+                n_pl_moved=$((n_pl_moved + 1))
+            else
+                echo "$purl" >> "$dir/private_left_in_inbox_not_moved.txt"
+                n_pl_not_moved=$((n_pl_not_moved + 1))
+            fi
+        done < "$dir/private_left_in_inbox.txt"
+        report_list "PRIVATE files left in inbox and not moved" "$n_pl_not_moved" "$dir/private_left_in_inbox_not_moved.txt"
+        if [[ "$n_pl_not_moved" -gt 0 ]]; then
+            priv_ok=false; priv_note="${priv_note:+$priv_note; }$n_pl_not_moved PRIVATE file(s) left in inbox, not moved"
+        fi
+        if [[ "$n_pl_moved" -gt 0 ]]; then
+            priv_warn="$n_pl_moved PRIVATE file(s) still in inbox (also in $private_bucket)"
+            echo "${YELLOW}  warning: $priv_warn, see $dir/private_left_in_inbox.txt${NC}"
+        fi
+    fi
+
+    local verdict="COMPLETE" note="" warn
+    warn="$lp_warn${lp_warn:+${priv_warn:+; }}$priv_warn"
     if [[ ! -s "$dir/expected_image_files.txt" ]]; then verdict="INCOMPLETE"; note="no FILE entries in image.xml"; fi
     if [[ "$n_missing" -gt 0 || "$n_not_mapped" -gt 0 ]]; then
         verdict="INCOMPLETE"; note="${note:+$note; }$n_missing missing in db, $n_not_mapped not mapped"
     fi
     if [[ "$lp_ok" != true ]]; then verdict="INCOMPLETE"; note="${note:+$note; }$lp_note"; fi
+    if [[ "$priv_ok" != true ]]; then verdict="INCOMPLETE"; note="${note:+$note; }$priv_note"; fi
 
     if [[ "$verdict" == "COMPLETE" ]]; then
-        if [[ -n "$lp_warn" ]]; then
-            note="warning: $lp_warn"
-            echo "  ${GREEN}COMPLETE${NC} ${YELLOW}(with warning: $lp_warn)${NC}"
+        if [[ -n "$warn" ]]; then
+            note="warning: $warn"
+            echo "  ${GREEN}COMPLETE${NC} ${YELLOW}(with warning: $warn)${NC}"
         else
             echo "  ${GREEN}COMPLETE${NC}"
         fi
     else
-        [[ -n "$lp_warn" ]] && note="$note; warning: $lp_warn"
+        [[ -n "$warn" ]] && note="$note; warning: $warn"
         echo "  ${RED}INCOMPLETE: $note${NC}"
     fi
     if [[ -n "$lp_info" ]]; then note="${note:+$note; }$lp_info"; fi
-    write_summary "$input" "$folder" "$accession" "$user" "$type" "$n_expected" "$n_mapped" "$n_missing" "$n_not_mapped" "$n_lp" "$n_lp_moved" "$n_lp_left" "$verdict" "$note"
+    write_summary "$input" "$folder" "$accession" "$user" "$type" "$n_expected" "$n_mapped" "$n_missing" "$n_not_mapped" "$n_lp" "$n_lp_moved" "$n_lp_left" "$n_priv" "$n_priv_left" "$verdict" "$note"
 }
 
 # Print a count and the first few entries of a list file
@@ -580,13 +687,13 @@ for input in "${inputs[@]}"; do
     else
         if ! folders=$(query_folders_of_accession "$input" 2> "$outdir/db_error.txt"); then
             echo "${RED}== $input: database query failed: $(grep -v "recovery conflict, retry" "$outdir/db_error.txt" | head -3)${NC}"
-            write_summary "$input" "" "$input" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
+            write_summary "$input" "" "$input" "" "" "" "" "" "" "" "" "" "" "" "ERROR" "database query failed"
             continue
         fi
         folders=$(echo "$folders" | awk 'NF')
         if [[ -z "$folders" ]]; then
             echo "${RED}== $input: no files are mapped to this accession${NC}"
-            write_summary "$input" "" "$input" "" "" "" "0" "" "" "" "" "" "NOT_FOUND" "no files mapped to accession"
+            write_summary "$input" "" "$input" "" "" "" "0" "" "" "" "" "" "" "" "NOT_FOUND" "no files mapped to accession"
             continue
         fi
         for folder in $folders; do
@@ -599,6 +706,8 @@ done
 if [[ "$skip_complete" == true ]]; then
     if [[ -n "$prev_summary" ]]; then
         echo "$n_skipped of ${#inputs[@]} inputs were COMPLETE in the previous summary ($prev_summary) and were skipped."
+    elif [[ "$prev_ignored" == true ]]; then
+        echo "The previous summary has other columns; all inputs were checked."
     else
         echo "No previous $summary_file found; all inputs were checked."
     fi
@@ -608,7 +717,7 @@ echo "Summary ($summary_file):"
 awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$summary_file" \
     | column -t -s $'\t'
 
-if awk -F'\t' 'NR > 1 && $13 != "COMPLETE" { bad = 1 } END { exit bad ? 0 : 1 }' "$summary_file"; then
+if awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "verdict") vc = i; next } $vc != "COMPLETE" { bad = 1 } END { exit bad ? 0 : 1 }' "$summary_file"; then
     exit 1
 fi
 exit 0
