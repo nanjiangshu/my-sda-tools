@@ -14,14 +14,16 @@ set -euo pipefail
 
 # The target can be FEGA-staging FEGA-prod BP-staging and BP-prod
 # The default is a LIVE run that asks you to type the target name first;
-# pass --dry-run to execute everything and roll back.
+# pass --dry-run to execute everything and roll back, or -y to skip the question.
 # usage: ./migrate_data_where_filesid_not_match_correlation_id.sh -target <target-environment>
 # Example: ./migrate_data_where_filesid_not_match_correlation_id.sh -target fega-staging
 
 DRY_RUN=false
+ASSUME_YES=false
 target=""
 
-usage="Usage: $0 -target <target-environment> [--dry-run]
+usage="Usage: $0 -target <target-environment> [--dry-run] [-y]
+  -y   live run without asking for the target name
 Example: $0 -target fega-staging --dry-run"
 if [ "$#" -lt 2 ] ; then
     echo "$usage"
@@ -32,6 +34,7 @@ while [[ "$#" -gt 0 ]]; do
     case $1 in
         -target) target="$2"; shift ;;
         --dry-run) DRY_RUN=true ;;
+        -y) ASSUME_YES=true ;;
         -*) echo "Unknown option: $1" ; echo "$usage" ; exit 1 ;;
         *) echo "Unknown argument: $1" ; echo "$usage" ; exit 1 ;;
     esac
@@ -84,10 +87,18 @@ if [ "$DRY_RUN" = true ]; then
 else
     echo "========= LIVE MIGRATION MODE ========="
     echo "WARNING: This will permanently modify data in $target."
-    read -r -p "Type the target name ($target) to continue: " confirm </dev/tty
-    if [ "$confirm" != "$target" ]; then
-        echo "Aborted."
-        exit 1
+    if [ "$ASSUME_YES" = true ]; then
+        echo "-y given: continuing without asking."
+    else
+        if ! { : </dev/tty; } 2>/dev/null; then
+            echo "Error: no terminal to ask for confirmation; pass -y to skip it." >&2
+            exit 1
+        fi
+        read -r -p "Type the target name ($target) to continue: " confirm </dev/tty
+        if [ "$confirm" != "$target" ]; then
+            echo "Aborted."
+            exit 1
+        fi
     fi
 fi
 

@@ -5,17 +5,27 @@ set -euo pipefail
 # submission_file_path is exactly <filepath> (optionally only for
 # <submission_user>), in bp-prod.
 # It refuses unless exactly one file matches, shows the entry to be deleted and
-# asks for confirmation first.
+# asks for confirmation first (-y skips the question, e.g. in a batch run).
 
-usage="Usage: $0 <filepath> <event_type> [submission_user]"
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+usage="Usage: $0 [-y] <filepath> <event_type> [submission_user]
+  -y   do not ask for confirmation before deleting"
+assume_yes=false
+args=()
+for arg in "$@"; do
+    case $arg in
+        -y) assume_yes=true ;;
+        -*) echo "Unknown option: $arg" >&2; echo "$usage"; exit 1 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+if [ "${#args[@]}" -lt 2 ] || [ "${#args[@]}" -gt 3 ]; then
     echo "$usage"
     exit 1
 fi
 
-filepath=$1
-event_type=$2
-user=${3:-}
+filepath=${args[0]}
+event_type=${args[1]}
+user=${args[2]:-}
 
 namespace="sda-prod"
 service_ro="svc/postgres-cluster-ro"
@@ -64,10 +74,18 @@ fi
 
 echo "File: $matches"
 echo "Entry to delete (id|file_id|event|started_at): $entry"
-read -r -p "Delete this entry from $namespace? [y/N] " answer </dev/tty
-if [[ "$answer" != [yY] ]]; then
-    echo "Aborted."
-    exit 1
+if [ "$assume_yes" = true ]; then
+    echo "-y given: deleting without asking."
+else
+    if ! { : </dev/tty; } 2>/dev/null; then
+        echo "Error: no terminal to ask for confirmation; pass -y to skip it." >&2
+        exit 1
+    fi
+    read -r -p "Delete this entry from $namespace? [y/N] " answer </dev/tty
+    if [[ "$answer" != [yY] ]]; then
+        echo "Aborted."
+        exit 1
+    fi
 fi
 
 deleted=$(psql_on "$service_rw" -v id="${entry%%|*}" <<'SQL'

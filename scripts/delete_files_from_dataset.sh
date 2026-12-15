@@ -1,12 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-usage="Usage: $0 -dataset-id <dataset_id> [-dry-run] [-all | -file-id-list <file_id_list_file>]"
+usage="Usage: $0 -dataset-id <dataset_id> [-dry-run] [-y] [-all | -file-id-list <file_id_list_file>]
+  -y   with -all, do not ask for the dataset id before deleting"
 
 dataset_id=""
 file_id_list_file=""
 is_all=false
 is_dry_run=false
+assume_yes=false
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
@@ -21,6 +23,7 @@ while [[ "$#" -gt 0 ]]; do
         -file-id-list) file_id_list_file="$2"; shift ;;
         -all) is_all=true ;;
         -dry-run) is_dry_run=true ;;
+        -y) assume_yes=true ;;
         *) echo "Unknown parameter: $1"; echo "$usage"; exit 1 ;;
     esac
     shift
@@ -67,10 +70,18 @@ SQL
         echo "Dry run: nothing deleted."
         exit 0
     fi
-    read -r -p "Type the dataset id ($dataset_id) to PERMANENTLY remove all $count file(s) from it: " confirm </dev/tty
-    if [[ "$confirm" != "$dataset_id" ]]; then
-        echo "Aborted."
-        exit 1
+    if [[ "$assume_yes" = true ]]; then
+        echo "-y given: deleting without asking."
+    else
+        if ! { : </dev/tty; } 2>/dev/null; then
+            echo "Error: no terminal to ask for confirmation; pass -y to skip it." >&2
+            exit 1
+        fi
+        read -r -p "Type the dataset id ($dataset_id) to PERMANENTLY remove all $count file(s) from it: " confirm </dev/tty
+        if [[ "$confirm" != "$dataset_id" ]]; then
+            echo "Aborted."
+            exit 1
+        fi
     fi
     echo "PERMANENTLY deleting all files for dataset $dataset_id ($digit_dataset_id)..."
     kubectl -n "$namespace" exec -i "$service_rw" -c postgres -- \
