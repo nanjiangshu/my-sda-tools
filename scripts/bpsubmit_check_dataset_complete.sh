@@ -26,6 +26,12 @@
 #      left in the inbox is only a warning when a file with the same name was
 #      moved; otherwise the dataset is INCOMPLETE. bpctl never ingests PRIVATE
 #      files, so this is checked in the buckets only. Use -no-private to skip.
+#      The bucket is listed once per run; a dataset not in that listing is
+#      listed again on its own. The default bucket is the production one: for
+#      another -target the check is off unless -private-bucket is given.
+#      Not checked: the submission version (any of the allowed file sets is
+#      accepted) and, for a PRIVATE file left in the inbox, whether its moved
+#      copy has the same content (only the file name is compared).
 #
 # A dataset is clinical when the folder name is not of the form
 # DATASET_<7 hex digits>, or when it has LANDING_PAGE files.
@@ -59,6 +65,7 @@ S3CMD_CONFIG_METADATA="${S3CMD_CONFIG_METADATA:-$HOME/.sda/s3cmd-bp-master-metad
 METADATA_BUCKET="public-metadata"
 S3CMD_CONFIG_PRIVATE="${S3CMD_CONFIG_PRIVATE:-$HOME/.sda/s3cmd-bp-master-private.conf}"
 private_bucket="metadata-2024-01"
+private_bucket_set=false
 check_private=true
 
 usage="Usage: $0 [OPTIONS] <DATASET_FOLDER|DATASET_ACCESSION> [...]
@@ -69,13 +76,14 @@ Options:
                          ('#' comments and empty lines are ignored)
   -o <dir>               output directory (default: $outdir)
   -target <target>       bp-prod (default) or bp-staging
-  -inbox-buckets <list>  inbox buckets to search for left-over landing pages
+  -inbox-buckets <list>  inbox buckets to search for left-over LANDING_PAGE and PRIVATE files
                          (default: \"$inbox_buckets\")
   -db-service <svc>      postgres service to query (default: the target's -ro service)
   -db-retries <n>        retries when a query is cancelled by a recovery conflict
                          (default: $db_retries)
   -private-bucket <b>    bucket the validator moves PRIVATE folders to
                          (default: $private_bucket)
+                         (needed for a -target other than bp-prod)
   -no-private            do not check the PRIVATE metadata
   -reuse                 reuse an image.xml already downloaded into the output
                          directory instead of fetching it from the archive again
@@ -101,7 +109,7 @@ while [[ $# -gt 0 ]]; do
         -db-service) db_service="$2"; shift 2 ;;
         -db-retries) db_retries="$2"; shift 2 ;;
         -inbox-buckets) inbox_buckets="$2"; shift 2 ;;
-        -private-bucket) private_bucket="$2"; shift 2 ;;
+        -private-bucket) private_bucket="$2"; private_bucket_set=true; shift 2 ;;
         -no-private) check_private=false; shift ;;
         -reuse) reuse=true; shift ;;
         -skip-complete) skip_complete=true; shift ;;
@@ -146,6 +154,11 @@ case $target in
     *) echo "Unknown target: $target" >&2; exit 1 ;;
 esac
 [[ -n "$db_service" ]] && service="$db_service"
+# the default private bucket and s3cmd config are the production ones
+if [[ "$target" != "bp-prod" && "$check_private" == true && "$private_bucket_set" != true ]]; then
+    echo "Note: no -private-bucket given for $target; the PRIVATE metadata is not checked" >&2
+    check_private=false
+fi
 
 confs=("$S3CMD_CONFIG_INBOX" "$S3CMD_CONFIG_METADATA")
 [[ "$check_private" == true ]] && confs+=("$S3CMD_CONFIG_PRIVATE")
@@ -169,12 +182,18 @@ mkdir -p "$outdir"
 # listed once for all datasets.
 private_keys="$outdir/private_bucket_keys.txt"
 if [[ "$check_private" == true ]]; then
-    if ! s3cmd -c "$S3CMD_CONFIG_PRIVATE" ls -r "s3://$private_bucket/" > "$outdir/private_bucket.raw" 2> "$outdir/private_bucket.err"; then
-        echo "Error: could not list s3://$private_bucket/: $(head -2 "$outdir/private_bucket.err")" >&2
+    # the listing holds the keys of every user, so keep it private and
+    # do not leave the raw listing behind
+    private_raw=$(mktemp)
+    if ! s3cmd -c "$S3CMD_CONFIG_PRIVATE" ls -r "s3://$private_bucket/" > "$private_raw" 2> "$private_raw.err"; then
+        echo "Error: could not list s3://$private_bucket/: $(head -2 "$private_raw.err")" >&2
+        rm -f "$private_raw" "$private_raw.err"
         exit 1
     fi
-    awk -v p="s3://$private_bucket/" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' "$outdir/private_bucket.raw" \
-        | grep '/PRIVATE/[^/]*$' | sort -u > "$private_keys" || true
+    ( umask 077
+      awk -v p="s3://$private_bucket/" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' "$private_raw" \
+          | grep '/PRIVATE/[^/]*$' | sort -u > "$private_keys" || true )
+    rm -f "$private_raw" "$private_raw.err"
 fi
 
 # Run a read-only SQL query given on stdin. Extra arguments are passed to psql,
@@ -307,9 +326,11 @@ write_summary() {
 # one and every one is COMPLETE (an accession can have one row per folder).
 previous_complete_rows() {
     [[ -n "$prev_summary" ]] || return 1
-    awk -F'\t' -v inp="$1" '
-        NR == 1 { for (i = 1; i <= NF; i++) if ($i == "verdict") vc = i; next }
-        $1 == inp { rows = rows $0 "\n"; n++; if ($vc != "COMPLETE") bad = 1 }
+    # with the PRIVATE check on, a row from a -no-private run (empty
+    # n_private) is not reused
+    awk -F'\t' -v inp="$1" -v cp="$check_private" '
+        NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "verdict") vc = i; if ($i == "n_private") pc = i }; next }
+        $1 == inp { rows = rows $0 "\n"; n++; if ($vc != "COMPLETE" || (cp == "true" && $pc == "")) bad = 1 }
         END { if (n == 0 || bad) exit 1; printf "%s", rows }' "$prev_summary"
 }
 
@@ -585,18 +606,34 @@ check_folder() {
         local user_us="${user//@/_}" ppref names
         ppref="$user_us/$accession/$folder/PRIVATE/"
         awk -v p="$ppref" 'index($0, p) == 1 { print substr($0, length(p) + 1) }' "$private_keys" > "$dir/private_moved.txt"
+        # not in the listing made at the start: the folder may have been
+        # moved since, so list its prefix again
+        if [[ ! -s "$dir/private_moved.txt" ]]; then
+            s3cmd -c "$S3CMD_CONFIG_PRIVATE" ls -r "s3://$private_bucket/$ppref" < /dev/null 2>/dev/null \
+                | awk -v p="s3://$private_bucket/$ppref" '{ for (i = 1; i <= NF; i++) if (index($i, p) == 1) { print substr($i, length(p) + 1); break } }' \
+                | grep -v '/' > "$dir/private_moved.txt" || true
+        fi
         awk -F/ -v u="$user_us" -v a="$accession" -v f="$folder" '$1 == u && $2 != a && $3 == f { print $2 }' "$private_keys" \
             | sort -u > "$dir/private_other_accessions.txt"
         : > "$dir/private_left_in_inbox.txt"
-        local pbucket
+        local pbucket plist_failed=""
         for pbucket in $inbox_buckets; do
-            s3cmd -c "$S3CMD_CONFIG_INBOX" ls -r "s3://$pbucket/$user_us/$folder/PRIVATE/" < /dev/null 2>/dev/null \
-                | awk '$NF ~ /^s3:\/\// { print $NF }' >> "$dir/private_left_in_inbox.txt" || true
+            if s3cmd -c "$S3CMD_CONFIG_INBOX" ls -r "s3://$pbucket/$user_us/$folder/PRIVATE/" < /dev/null \
+                    > "$dir/private_inbox.raw" 2> "$dir/private_inbox.err"; then
+                awk '$NF ~ /^s3:\/\// { print $NF }' "$dir/private_inbox.raw" >> "$dir/private_left_in_inbox.txt"
+            else
+                plist_failed="${plist_failed:+$plist_failed, }$pbucket"
+                echo "${RED}  Error: could not list s3://$pbucket/$user_us/$folder/PRIVATE/: $(head -2 "$dir/private_inbox.err")${NC}"
+            fi
         done
+        rm -f "$dir/private_inbox.raw"
         n_priv=$(wc -l < "$dir/private_moved.txt" | tr -d ' ')
         n_priv_left=$(wc -l < "$dir/private_left_in_inbox.txt" | tr -d ' ')
-        # file names without extension, lower case, sorted, joined with "+"
-        names=$(sed -E 's/\.c4gh$//; s/\.xml$//' "$dir/private_moved.txt" | tr 'A-Z' 'a-z' | sort -u | paste -sd+ -)
+        # file names in lower case up to the first dot, sorted, joined with "+"
+        # (the validator matches the prefix "<name>.")
+        local n_names
+        names=$(tr 'A-Z' 'a-z' < "$dir/private_moved.txt" | sed -E 's/\..*$//' | sort -u | paste -sd+ -)
+        n_names=$(tr 'A-Z' 'a-z' < "$dir/private_moved.txt" | sed -E 's/\..*$//' | sort -u | grep -c . || true)
 
         echo "  PRIVATE files: $n_priv in s3://$private_bucket/$ppref${names:+ ($names)}"
         if [[ "$n_priv" -eq 0 ]]; then
@@ -611,6 +648,10 @@ check_folder() {
                 *) priv_ok=false; priv_note="unexpected PRIVATE files: $names"
                    echo "${RED}  $priv_note (expected rems+organisation[+datacite], or DAC+submission)${NC}" ;;
             esac
+            if [[ "$priv_ok" == true && "$n_priv" -ne "$n_names" ]]; then
+                priv_ok=false; priv_note="$n_priv PRIVATE files for $n_names names ($names), see $dir/private_moved.txt"
+                echo "${RED}  $priv_note${NC}"
+            fi
             if [[ -s "$dir/private_other_accessions.txt" ]]; then
                 echo "${YELLOW}  note: PRIVATE of $folder is also under $(paste -sd, - < "$dir/private_other_accessions.txt")${NC}"
             fi
@@ -623,7 +664,7 @@ check_folder() {
         while IFS= read -r purl; do
             [[ -z "$purl" ]] && continue
             pname="${purl##*/}"
-            if grep -qxF "$pname" "$dir/private_moved.txt"; then
+            if grep -qxF -- "$pname" "$dir/private_moved.txt"; then
                 n_pl_moved=$((n_pl_moved + 1))
             else
                 echo "$purl" >> "$dir/private_left_in_inbox_not_moved.txt"
@@ -631,6 +672,9 @@ check_folder() {
             fi
         done < "$dir/private_left_in_inbox.txt"
         report_list "PRIVATE files left in inbox and not moved" "$n_pl_not_moved" "$dir/private_left_in_inbox_not_moved.txt"
+        if [[ -n "$plist_failed" ]]; then
+            priv_ok=false; priv_note="${priv_note:+$priv_note; }could not list PRIVATE in $plist_failed"
+        fi
         if [[ "$n_pl_not_moved" -gt 0 ]]; then
             priv_ok=false; priv_note="${priv_note:+$priv_note; }$n_pl_not_moved PRIVATE file(s) left in inbox, not moved"
         fi
