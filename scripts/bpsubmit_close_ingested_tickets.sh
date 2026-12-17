@@ -265,6 +265,7 @@ job_state() {
 close_conversation() {
     TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$INGESTED_TAG" "$@" <<'PY'
 import json, re, sys
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 sys.path.insert(0, sys.argv[1])
 import send_email_through_bptickets as t
@@ -303,7 +304,7 @@ def snapshot(c):
     is working on it)."""
     ths = (c.get("_embedded") or {}).get("threads", [])
     return (c.get("status"), c.get("state"), c.get("mailboxId"),
-            sorted(json.dumps([x.get("id"), x.get("type"), x.get("state"), x.get("body")], default=str)
+            sorted(json.dumps([x.get("id"), x.get("type"), x.get("state"), x.get("createdAt"), x.get("body")], default=str)
                    for x in ths if isinstance(x, dict)))
 
 try:
@@ -338,11 +339,18 @@ try:
     # (a question, or a thanks), an internal note or any other kind of thread (e.g. chat) is
     # for a person to read. Only lineitems (status changes, assignments) are not messages.
     talk = [x for x in all_threads if x.get("type") != "lineitem"]
-    # The order must be known: every thread needs its time and a numeric id
-    if any(not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)?", str(x.get("createdAt") or ""))
-           or not str(x.get("id") or "").isdigit() for x in talk):
-        raise t.TicketError("the order of its threads cannot be read (time or id missing); left open")
-    talk.sort(key=lambda x: (str(x.get("createdAt")), int(x.get("id"))))
+    # The order must be known: every thread needs a valid time (compared as a time in UTC,
+    # not as text) and a numeric id
+    def when(x):
+        v = str(x.get("createdAt") or "")
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", v):
+            raise ValueError(v)
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(timezone.utc)
+    try:
+        keyed = [((when(x), int(str(x.get("id")))), x) for x in talk]
+    except ValueError:
+        raise t.TicketError("the order of its threads cannot be read (time or id missing or invalid); left open")
+    talk = [x for _, x in sorted(keyed, key=lambda kx: kx[0])]
     if not talk or talk[-1].get("type") != "message":
         last = talk[-1].get("type") if talk else "none"
         raise t.TicketError(f"its newest thread is not a reply sent by an agent ({last}); left open")
@@ -405,7 +413,7 @@ try:
     def passed(f, txt):
         # The words of the sentence in any case and spacing, the folder name exactly
         return re.search(r"(?i:we\s+are\s+pleased\s+to\s+inform\s+you\s+that\s+your\s+submission\s+in\s+the\s+folder)\s+"
-                         + re.escape(f) + r"\s+(?i:has\s+successfully\s+passed\s+validation)\b", txt)
+                         + re.escape(f) + r"\s+(?i:has\s+successfully\s+passed\s+validation)\.", txt)
     texts = [(x, visible(str(x.get("body") or ""))) for x in threads]
     missing = [f for f in folders if not any(passed(f, txt) for _, txt in texts)]
     if missing:
