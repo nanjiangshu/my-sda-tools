@@ -40,8 +40,9 @@ usage() {
     echo "  ingested, the tag '${INGESTED_TAG}' is added to the conversation and it is closed,"
     echo "  without a reply (the uploader gets no email). A conversation that is already closed"
     echo "  with the tag is left alone. A conversation is not changed if it is outside"
-    echo "  TICKET_MAILBOX_ID (default 2), or if its subject and threads do not name every"
-    echo "  dataset folder listed for it (the 'validation successful' reply names the folder)."
+    echo "  TICKET_MAILBOX_ID (default 2), if no reply sent by an agent names every dataset"
+    echo "  folder listed for it (the 'validation successful' reply names the folder), or if it"
+    echo "  changes while it is checked. When in doubt, a ticket is left open."
     echo "  Each run writes the completeness check to a new folder OUTDIR/run.XXXXXX."
     echo ""
     echo "  Environment: CHECK_SCRIPT (default ${CHECK_SCRIPT}),"
@@ -232,9 +233,9 @@ job_state() {
 # then the dataset folders listed for it.
 # Prints "closed" or "already"; exits non-zero on error. So that a wrong id in the list
 # cannot close someone else's ticket, the conversation must be in the mailbox
-# TICKET_MAILBOX_ID, and every folder must be named in its subject or one of its threads
-# (submit_dataset.sh's "validation successful" reply names the folder; drafts and internal
-# notes do not count).
+# TICKET_MAILBOX_ID, and every folder must be named in a reply sent by an agent
+# (submit_dataset.sh's "validation successful" reply names the folder). Whenever anything
+# is uncertain, the ticket is left open: it can always be closed by hand.
 close_conversation() {
     TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$INGESTED_TAG" "$@" <<'PY'
 import json, re, sys
@@ -244,11 +245,22 @@ import send_email_through_bptickets as t
 
 tag, cid, folders = sys.argv[2], int(sys.argv[3]), sys.argv[4:]
 s = t.get_settings(require_send=True)
-try:
+def read():
     _, raw = t._request(s, "GET", f"/api/conversations/{cid}?embed=threads,tags")
-    conv = json.loads(raw)
-    if not isinstance(conv, dict):
+    c = json.loads(raw)
+    if not isinstance(c, dict):
         raise t.TicketError("cannot read the conversation")
+    return c
+
+def snapshot(c):
+    """What must not change between the checks and the close: status, state, mailbox and
+    the threads (a new reply or note means someone is working on it)."""
+    ths = (c.get("_embedded") or {}).get("threads", [])
+    return (c.get("status"), c.get("state"), c.get("mailboxId"),
+            sorted(str(x.get("id")) for x in ths if isinstance(x, dict)))
+
+try:
+    conv = read()
     mailbox = conv.get("mailboxId")
     if mailbox is None or str(mailbox) != s["mailbox_id"]:
         raise t.TicketError(f"is in mailbox {mailbox}, not {s['mailbox_id']} (TICKET_MAILBOX_ID); not changed")
@@ -258,9 +270,10 @@ try:
     status = conv.get("status")
     if status not in ("active", "pending", "closed"):
         raise t.TicketError(f"has status '{status}'; not changed")
-    # Only sent messages count: not drafts, and not internal notes
+    # Only replies sent by an agent count (like submit_dataset.sh's "validation successful"
+    # reply): not the subject or the uploader's messages, not drafts, not internal notes
     threads = [x for x in (conv.get("_embedded") or {}).get("threads", [])
-               if isinstance(x, dict) and x.get("type") in ("customer", "message") and x.get("state") != "draft"]
+               if isinstance(x, dict) and x.get("type") == "message" and x.get("state") in (None, "published")]
     # Visible text only: names inside tags (e.g. a link target), attributes or comments do not
     # count, nor text that is not shown (script, style, display:none, ...). Inline tags join
     # their text (<b>A</b>.v2 is "A.v2"); block tags separate it.
@@ -298,13 +311,13 @@ try:
         parser.close()
         return "".join(parser.parts)
     bodies = [visible(str(x.get("body") or "")) for x in threads]
-    text = "\n".join([str(conv.get("subject") or "")] + bodies)
+    text = "\n".join(bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
     missing = [f for f in folders
                if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", text)]
     if missing:
-        raise t.TicketError(f"does not mention {', '.join(missing)} in its subject or threads "
-                            "(wrong conversation id?); not changed")
+        raise t.TicketError(f"no reply sent by an agent names {', '.join(missing)} "
+                            "(wrong conversation id?); left open")
     tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
     names = {str((x.get("name") if isinstance(x, dict) else x) or "").casefold() for x in tags}
     has_tag = tag.casefold() in names
@@ -316,14 +329,20 @@ try:
         # close failed). Someone has to read it: never close it again automatically.
         raise t.TicketError(f"already has the tag '{tag}' but is {status} again (uploader replied?); "
                             "not closed again, check it by hand")
-    if not has_tag:
-        t.add_tags(s, cid, [tag], keep_existing=True)
+    before = snapshot(conv)
+    if snapshot(read()) != before:
+        raise t.TicketError("changed while it was being checked; left open")
+    t.add_tags(s, cid, [tag], keep_existing=True)
+    # Read it once more right before closing: anything new (a reply, a note, a status change)
+    # leaves it open. It then has the tag while open and is held for a person on the next run.
+    if snapshot(read()) != before:
+        raise t.TicketError(f"changed while it was being tagged; the tag '{tag}' is on it, but it is left open")
     try:
         t._request(s, "PUT", f"/api/conversations/{cid}", {"status": "closed", "byUser": int(s["user_id"])})
     except Exception as e:
         raise t.TicketError(f"the tag '{tag}' is on it, but closing it failed: {e}") from e
     print("closed")
-except Exception as e:  # any failure: report it, the ticket is retried on the next run
+except Exception as e:  # any failure or doubt: report it and leave the ticket as it is
     print(f"conversation #{cid}: {e}", file=sys.stderr)
     sys.exit(1)
 PY
