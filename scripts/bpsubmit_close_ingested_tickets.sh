@@ -74,7 +74,7 @@ done
 [[ -n "$LIST_FILE" ]] || usage
 [[ -f "$LIST_FILE" ]] || { echo "[-] Error: List file '$LIST_FILE' not found." >&2; exit 1; }
 # bash drops NUL bytes when it reads a line, which could join two numbers: refuse such a file
-if [[ $(tr -d '\000' < "$LIST_FILE" | wc -c) -ne $(wc -c < "$LIST_FILE") ]]; then
+if [[ $(LC_ALL=C tr -cd '\000' < "$LIST_FILE" | wc -c) -gt 0 ]]; then
     echo "[-] Error: List file '$LIST_FILE' contains NUL bytes." >&2
     exit 1
 fi
@@ -391,23 +391,26 @@ try:
         parser.feed(body)
         parser.close()
         return "".join(parser.parts)
-    # The whole folder name: DATASET_AAA must not match DATASET_AAAB
-    def named(f, txt):
-        return re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-])", txt)
-    # The validation reply of each folder: an agent reply that names it and says it passed
-    # validation (submit_dataset.sh: "... the folder <b>X</b> has successfully passed
-    # validation"). The latest one of each folder counts: an earlier "validation failed"
-    # reply and the uploader's answer to it come before it.
+    # The validation reply of each folder: an agent reply with the sentence submit_dataset.sh
+    # sends, "... the folder <b>X</b> has successfully passed validation", with exactly this
+    # folder in it (not "has not passed", not another folder's sentence). Replies worded
+    # differently do not count: the ticket is then left open. The latest such reply of each
+    # folder counts, so an earlier "validation failed" reply and the uploader's answer to it
+    # come before it.
+    def passed(f, txt):
+        return re.search(r"\bfolder\s+" + re.escape(f) + r"\s+has\s+successfully\s+passed\s+validation\b", txt, re.I)
     texts = [(x, visible(str(x.get("body") or ""))) for x in threads]
-    passed = lambda txt: re.search(r"\bpassed\s+(the\s+)?validation\b", txt, re.I)
-    missing = [f for f in folders if not any(named(f, txt) and passed(txt) for _, txt in texts)]
+    missing = [f for f in folders if not any(passed(f, txt) for _, txt in texts)]
     if missing:
-        raise t.TicketError(f"no agent reply says that {', '.join(missing)} passed validation "
-                            "(wrong conversation id, or a reply worded differently); left open")
-    # After the newest of these replies only agent replies may follow: anything the uploader
-    # (or anyone else) wrote since then, even if an agent answered it, may still be pending
-    anchor = max(i for i, x in enumerate(talk)
-                 if any(x is y and passed(txt) and any(named(f, txt) for f in folders) for y, txt in texts))
+        raise t.TicketError(f"no agent reply says that the folder {', '.join(missing)} has successfully passed "
+                            "validation (wrong conversation id, or a reply worded differently); left open")
+    # Only agent replies may follow the newest validation reply of each folder: anything the
+    # uploader (or anyone else) wrote after any of them, even if an agent answered it, may
+    # still be pending. (With several datasets, a message between the replies of two of them
+    # therefore also leaves the ticket open.)
+    def newest(f):
+        return max(i for i, x in enumerate(talk) if any(x is y and passed(f, txt) for y, txt in texts))
+    anchor = min(newest(f) for f in folders)
     later = [x.get("type") for x in talk[anchor + 1:] if x.get("type") != "message"]
     if later:
         raise t.TicketError(f"has threads after the reply that says the dataset passed validation ({', '.join(later)}); left open")
