@@ -338,7 +338,11 @@ try:
     # (a question, or a thanks), an internal note or any other kind of thread (e.g. chat) is
     # for a person to read. Only lineitems (status changes, assignments) are not messages.
     talk = [x for x in all_threads if x.get("type") != "lineitem"]
-    talk.sort(key=lambda x: (str(x.get("createdAt") or ""), int(x.get("id") or 0) if str(x.get("id") or "").isdigit() else 0))
+    # The order must be known: every thread needs its time and a numeric id
+    if any(not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)?", str(x.get("createdAt") or ""))
+           or not str(x.get("id") or "").isdigit() for x in talk):
+        raise t.TicketError("the order of its threads cannot be read (time or id missing); left open")
+    talk.sort(key=lambda x: (str(x.get("createdAt")), int(x.get("id"))))
     if not talk or talk[-1].get("type") != "message":
         last = talk[-1].get("type") if talk else "none"
         raise t.TicketError(f"its newest thread is not a reply sent by an agent ({last}); left open")
@@ -392,13 +396,16 @@ try:
         parser.close()
         return "".join(parser.parts)
     # The validation reply of each folder: an agent reply with the sentence submit_dataset.sh
-    # sends, "... the folder <b>X</b> has successfully passed validation", with exactly this
+    # sends, "We are pleased to inform you that your submission in the folder <b>X</b> has
+    # successfully passed validation", with exactly this
     # folder in it (not "has not passed", not another folder's sentence). Replies worded
     # differently do not count: the ticket is then left open. The latest such reply of each
     # folder counts, so an earlier "validation failed" reply and the uploader's answer to it
     # come before it.
     def passed(f, txt):
-        return re.search(r"\bfolder\s+" + re.escape(f) + r"\s+has\s+successfully\s+passed\s+validation\b", txt, re.I)
+        # The words of the sentence in any case and spacing, the folder name exactly
+        return re.search(r"(?i:we\s+are\s+pleased\s+to\s+inform\s+you\s+that\s+your\s+submission\s+in\s+the\s+folder)\s+"
+                         + re.escape(f) + r"\s+(?i:has\s+successfully\s+passed\s+validation)\b", txt)
     texts = [(x, visible(str(x.get("body") or ""))) for x in threads]
     missing = [f for f in folders if not any(passed(f, txt) for _, txt in texts)]
     if missing:
