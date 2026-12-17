@@ -204,11 +204,24 @@ fi
 
 # Verdict of one input: COMPLETE only if it has rows and all of them are COMPLETE
 # (a folder mapped to several accessions has one row per accession)
+# Each row of the input must also be for that very folder (the check resolves names that do
+# not start with DATASET_ as accessions, which can give another folder).
 completeness_of() {
     INP="$1" awk -F'\t' '
-        NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "input") ic = i; if ($i == "verdict") vc = i; if ($i == "note") nc = i }; next }
-        $ic == ENVIRON["INP"] { n++; if ($vc != "COMPLETE") { bad = 1; v = $vc ((nc && $nc != "") ? ": " $nc : "") } }
+        NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "input") ic = i; if ($i == "folder") fc = i; if ($i == "verdict") vc = i; if ($i == "note") nc = i }; next }
+        $ic == ENVIRON["INP"] {
+            n++
+            if (!fc || $fc != ENVIRON["INP"]) { bad = 1; v = "OTHER_FOLDER: " (fc ? $fc : "no folder column") }
+            else if ($vc != "COMPLETE") { bad = 1; v = $vc ((nc && $nc != "") ? ": " $nc : "") }
+        }
         END { if (n == 0) print "NOT_CHECKED"; else if (bad) print v; else print "COMPLETE" }' "$SUMMARY"
+}
+
+# The dataset accessions the check found COMPLETE for a folder, one per line
+accessions_of() {
+    INP="$1" awk -F'\t' '
+        NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "input") ic = i; if ($i == "accession") ac = i; if ($i == "verdict") vc = i }; next }
+        ac && $ic == ENVIRON["INP"] && $vc == "COMPLETE" && $ac != "" { print $ac }' "$SUMMARY"
 }
 
 # State of the ingestion job of a folder: COMPLETED, FAILED, RUNNING, NOT_FOUND, ERROR, or
@@ -217,12 +230,18 @@ completeness_of() {
 job_state() {
     local folder="$1" job="$2" out
     if ! out=$(kubectl -n "$NAMESPACE" get job --request-timeout=20s \
-            -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}FOLDER={.spec.template.spec.containers[*].env[?(@.name=="DATASET_FOLDER")].value}{"\n"}' \
+            -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}FOLDER={.spec.template.spec.containers[*].env[?(@.name=="DATASET_FOLDER")].value}{"\n"}DATASET_ID={.spec.template.spec.containers[*].env[?(@.name=="DATASET_ID")].value}{"\n"}' \
             -- "$job" 2>&1); then
         if grep -q 'NotFound' <<< "$out"; then echo "NOT_FOUND"; else echo "ERROR"; fi
         return
     fi
+    local dataset_id
+    dataset_id=$(sed -n 's/^DATASET_ID=//p' <<< "$out" | head -1)
     if ! grep -qxF "FOLDER=${folder}" <<< "$out"; then echo "OTHER_FOLDER"
+    # The job must be the submission the completeness check verified (a folder submitted
+    # again gets a new dataset id and a new job)
+    elif [[ -z "$dataset_id" ]] || ! grep -qxF -- "$dataset_id" <<< "$(accessions_of "$folder")"; then
+        echo "OTHER_DATASET_ID(${dataset_id:-none})"
     elif grep -qx 'Complete=True' <<< "$out"; then echo "COMPLETED"
     elif grep -qx 'Failed=True' <<< "$out"; then echo "FAILED"
     else echo "RUNNING"
@@ -252,12 +271,22 @@ def read():
         raise t.TicketError("cannot read the conversation")
     return c
 
+def tag_names(c):
+    """The conversation's tags (casefolded); None if the response has no tag list."""
+    emb = c.get("_embedded") or {}
+    if "tags" in c: tags = c.get("tags")
+    elif "tags" in emb: tags = emb.get("tags")
+    else: return None
+    return {str((x.get("name") if isinstance(x, dict) else x) or "").casefold() for x in (tags or [])}
+
 def snapshot(c):
     """What must not change between the checks and the close: status, state, mailbox and
-    the threads (a new reply or note means someone is working on it)."""
+    every thread with its type, state and text (a new or edited reply or note means someone
+    is working on it)."""
     ths = (c.get("_embedded") or {}).get("threads", [])
     return (c.get("status"), c.get("state"), c.get("mailboxId"),
-            sorted(str(x.get("id")) for x in ths if isinstance(x, dict)))
+            sorted(json.dumps([x.get("id"), x.get("type"), x.get("state"), x.get("body")], default=str)
+                   for x in ths if isinstance(x, dict)))
 
 try:
     conv = read()
@@ -270,6 +299,17 @@ try:
     status = conv.get("status")
     if status not in ("active", "pending", "closed"):
         raise t.TicketError(f"has status '{status}'; not changed")
+    all_threads = [x for x in (conv.get("_embedded") or {}).get("threads", []) if isinstance(x, dict)]
+    # Any draft (an agent is writing a reply) means someone is working on it
+    if any(x.get("state") not in (None, "published") for x in all_threads):
+        raise t.TicketError("has a draft or unpublished thread; left open")
+    # The newest message must be a reply sent by an agent: a newer message of the uploader
+    # (a question, or a thanks) or an internal note is for a person to read
+    talk = [x for x in all_threads if x.get("type") in ("customer", "message", "note")]
+    talk.sort(key=lambda x: (str(x.get("createdAt") or ""), int(x.get("id") or 0) if str(x.get("id") or "").isdigit() else 0))
+    if not talk or talk[-1].get("type") != "message":
+        last = talk[-1].get("type") if talk else "none"
+        raise t.TicketError(f"its newest thread is not a reply sent by an agent ({last}); left open")
     # Only replies sent by an agent count (like submit_dataset.sh's "validation successful"
     # reply): not the subject or the uploader's messages, not drafts, not internal notes
     threads = [x for x in (conv.get("_embedded") or {}).get("threads", [])
@@ -278,7 +318,8 @@ try:
     # count, nor text that is not shown (script, style, display:none, ...). Inline tags join
     # their text (<b>A</b>.v2 is "A.v2"); block tags separate it.
     class Text(HTMLParser):
-        HIDDEN = {"script", "style", "head", "title", "template", "noscript"}
+        # blockquote: text the agent quoted (e.g. the uploader's message) does not count
+        HIDDEN = {"script", "style", "head", "title", "template", "noscript", "blockquote"}
         BLOCK = {"p", "br", "div", "li", "ul", "ol", "tr", "td", "th", "table", "blockquote",
                  "h1", "h2", "h3", "h4", "h5", "h6", "hr", "pre"}
         VOID = {"br", "hr", "img", "input", "meta", "link", "wbr", "area", "base", "col"}
@@ -289,20 +330,22 @@ try:
         def hidden(self):
             return any(h for _, h in self.stack)
         def handle_starttag(self, tag, attrs):
-            if tag in self.BLOCK: self.parts.append("\n")
-            if tag in self.VOID: return
-            a = dict(attrs)
+            a = dict(attrs or [])
             style = re.sub(r"\s+", "", str(a.get("style") or "")).lower()
             hide = tag in self.HIDDEN or "hidden" in a or "display:none" in style or "visibility:hidden" in style
+            # A hidden element takes no space: no line break for it either
+            if tag in self.BLOCK and not hide and not self.hidden(): self.parts.append("\n")
+            if tag in self.VOID: return
             self.stack.append((tag, hide))
         def handle_startendtag(self, tag, attrs):
-            if tag in self.BLOCK: self.parts.append("\n")
+            if tag in self.BLOCK and not self.hidden(): self.parts.append("\n")
         def handle_endtag(self, tag):
-            if tag in self.BLOCK: self.parts.append("\n")
+            was_hidden = self.hidden()
             for i in range(len(self.stack) - 1, -1, -1):
                 if self.stack[i][0] == tag:
                     del self.stack[i:]
                     break
+            if tag in self.BLOCK and not was_hidden: self.parts.append("\n")
         def handle_data(self, data):
             if not self.hidden(): self.parts.append(data)
     def visible(body):
@@ -318,8 +361,9 @@ try:
     if missing:
         raise t.TicketError(f"no reply sent by an agent names {', '.join(missing)} "
                             "(wrong conversation id?); left open")
-    tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
-    names = {str((x.get("name") if isinstance(x, dict) else x) or "").casefold() for x in tags}
+    names = tag_names(conv)
+    if names is None:
+        raise t.TicketError("its tags cannot be read; left open")
     has_tag = tag.casefold() in names
     if has_tag:
         if status == "closed":
@@ -330,12 +374,14 @@ try:
         raise t.TicketError(f"already has the tag '{tag}' but is {status} again (uploader replied?); "
                             "not closed again, check it by hand")
     before = snapshot(conv)
-    if snapshot(read()) != before:
+    again = read()
+    if snapshot(again) != before or tag_names(again) != names:
         raise t.TicketError("changed while it was being checked; left open")
     t.add_tags(s, cid, [tag], keep_existing=True)
     # Read it once more right before closing: anything new (a reply, a note, a status change)
     # leaves it open. It then has the tag while open and is held for a person on the next run.
-    if snapshot(read()) != before:
+    last = read()
+    if snapshot(last) != before or tag_names(last) != names | {tag.casefold()}:
         raise t.TicketError(f"changed while it was being tagged; the tag '{tag}' is on it, but it is left open")
     try:
         t._request(s, "PUT", f"/api/conversations/{cid}", {"status": "closed", "byUser": int(s["user_id"])})
