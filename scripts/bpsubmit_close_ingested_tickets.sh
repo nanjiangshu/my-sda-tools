@@ -277,7 +277,13 @@ def tag_names(c):
     if "tags" in c: tags = c.get("tags")
     elif "tags" in emb: tags = emb.get("tags")
     else: return None
-    return {str((x.get("name") if isinstance(x, dict) else x) or "").casefold() for x in (tags or [])}
+    if not isinstance(tags, list): return None
+    names = set()
+    for x in tags:
+        name = x.get("name") if isinstance(x, dict) else x
+        if not isinstance(name, str) or not name: return None
+        names.add(name.casefold())
+    return names
 
 def snapshot(c):
     """What must not change between the checks and the close: status, state, mailbox and
@@ -338,7 +344,10 @@ try:
             if tag in self.VOID: return
             self.stack.append((tag, hide))
         def handle_startendtag(self, tag, attrs):
-            if tag in self.BLOCK and not self.hidden(): self.parts.append("\n")
+            a = dict(attrs or [])
+            style = re.sub(r"\s+", "", str(a.get("style") or "")).lower()
+            hide = tag in self.HIDDEN or "hidden" in a or "display:none" in style or "visibility:hidden" in style
+            if tag in self.BLOCK and not hide and not self.hidden(): self.parts.append("\n")
         def handle_endtag(self, tag):
             was_hidden = self.hidden()
             for i in range(len(self.stack) - 1, -1, -1):
@@ -357,7 +366,7 @@ try:
     text = "\n".join(bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
     missing = [f for f in folders
-               if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", text)]
+               if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-])", text)]
     if missing:
         raise t.TicketError(f"no reply sent by an agent names {', '.join(missing)} "
                             "(wrong conversation id?); left open")
@@ -455,6 +464,19 @@ for i in "${!FOLDERS[@]}"; do
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
         READY+=("$label")
+        continue
+    fi
+    # Check the jobs again right before the ticket is touched: a job can be replaced (e.g. a
+    # restarted job) while the other conversations are handled
+    changed=""
+    for f in "${folders[@]}"; do
+        j=$(tr '[:upper:]' '[:lower:]' <<< "${f//_/-}")
+        st=$(job_state "$f" "$j")
+        [[ "$st" == "COMPLETED" ]] || changed+="${f}=${st} "
+    done
+    if [[ -n "$changed" ]]; then
+        echo "[-] conversation #${conv}: a job changed during the run (${changed% }); left open." >&2
+        TICKET_FAILED+=("$label")
         continue
     fi
     if result=$(close_conversation "$conv" "${folders[@]}" < /dev/null); then
