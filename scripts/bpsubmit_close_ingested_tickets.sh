@@ -151,9 +151,8 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     fi
     # One spelling per conversation (00123 and 123 are the same ticket)
     conv="${conv#"${conv%%[!0]*}"}"
-    conv="${conv:-0}"
-    if [[ ${#conv} -gt 18 ]]; then
-        echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is too long. Skipping." >&2
+    if [[ -z "$conv" || ${#conv} -gt 18 ]]; then
+        echo "[-] Line ${line_no}: CONVERSATION_ID for '${folder}' is 0 or longer than 18 digits. Skipping." >&2
         BAD+=("${folder} (line ${line_no}: invalid CONVERSATION_ID)")
         BLOCK_ALL=1
         continue
@@ -263,17 +262,36 @@ try:
     threads = [x for x in (conv.get("_embedded") or {}).get("threads", [])
                if isinstance(x, dict) and x.get("type") in ("customer", "message") and x.get("state") != "draft"]
     # Visible text only: names inside tags (e.g. a link target), attributes or comments do not
-    # count. Inline tags join their text (<b>A</b>.v2 is "A.v2"); block tags separate it.
+    # count, nor text that is not shown (script, style, display:none, ...). Inline tags join
+    # their text (<b>A</b>.v2 is "A.v2"); block tags separate it.
     class Text(HTMLParser):
+        HIDDEN = {"script", "style", "head", "title", "template", "noscript"}
         BLOCK = {"p", "br", "div", "li", "ul", "ol", "tr", "td", "th", "table", "blockquote",
                  "h1", "h2", "h3", "h4", "h5", "h6", "hr", "pre"}
+        VOID = {"br", "hr", "img", "input", "meta", "link", "wbr", "area", "base", "col"}
         def __init__(self):
             super().__init__(convert_charrefs=True)
             self.parts = []
+            self.stack = []  # (tag, hidden) of the open elements
+        def hidden(self):
+            return any(h for _, h in self.stack)
         def handle_starttag(self, tag, attrs):
             if tag in self.BLOCK: self.parts.append("\n")
-        handle_endtag = lambda self, tag: self.handle_starttag(tag, None)
-        def handle_data(self, data): self.parts.append(data)
+            if tag in self.VOID: return
+            a = dict(attrs)
+            style = re.sub(r"\s+", "", str(a.get("style") or "")).lower()
+            hide = tag in self.HIDDEN or "hidden" in a or "display:none" in style or "visibility:hidden" in style
+            self.stack.append((tag, hide))
+        def handle_startendtag(self, tag, attrs):
+            if tag in self.BLOCK: self.parts.append("\n")
+        def handle_endtag(self, tag):
+            if tag in self.BLOCK: self.parts.append("\n")
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    break
+        def handle_data(self, data):
+            if not self.hidden(): self.parts.append(data)
     def visible(body):
         parser = Text()
         parser.feed(body)
