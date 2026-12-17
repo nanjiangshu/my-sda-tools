@@ -35,7 +35,7 @@ usage() {
     echo "  with the tag is left alone. A conversation is not changed if it is outside"
     echo "  TICKET_MAILBOX_ID (default 2), or if its subject and threads do not name every"
     echo "  dataset folder listed for it (the 'validation successful' reply names the folder)."
-    echo "  OUTDIR/summary.tsv is replaced on every run."
+    echo "  OUTDIR/summary.tsv is replaced on every run; only one run at a time may use an OUTDIR."
     echo ""
     echo "  Environment: CHECK_SCRIPT (default ${CHECK_SCRIPT}),"
     echo "  BATCH_SUBMIT_DIR, the sda-bpctl folder with send_email_through_bptickets.py (default"
@@ -130,7 +130,8 @@ BAD=()
 # Conversations with a rejected line: never closed, a dataset of theirs may be missing
 BLOCKED_CONVS=" "
 line_no=0
-while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" ]]; do
+# The last line may have no newline: read still sets the fields, so process it too
+while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" || -n "${conv:-}" ]]; do
     line_no=$((line_no + 1))
     folder=$(trim "${folder:-}"); folder="${folder%$'\r'}"
     conv=$(trim "${conv:-}"); conv="${conv%$'\r'}"
@@ -169,8 +170,16 @@ fi
 echo "=========================================================================="
 echo " [batch] Checking completeness of ${#FOLDERS[@]} dataset(s) (output: ${OUTDIR})"
 echo "=========================================================================="
+# One run at a time per OUTDIR: two runs would read each other's summary.tsv
+mkdir -p "$OUTDIR" || exit 1
+LOCK_DIR="$OUTDIR/.bpsubmit_close_ingested_tickets.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "[-] Error: another run is using ${OUTDIR} (lock ${LOCK_DIR}). If no run is active, remove the lock: rmdir '${LOCK_DIR}'" >&2
+    exit 1
+fi
+check_list=""
+trap '/bin/rm -f "$check_list"; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
 check_list=$(mktemp "${TMPDIR:-/tmp}/bpsubmit_close_ingested_tickets.XXXXXX") || exit 1
-trap 'rm -f "$check_list"' EXIT
 printf '%s\n' "${FOLDERS[@]}" > "$check_list"
 SUMMARY="$OUTDIR/summary.tsv"
 # Never read a summary left over from an earlier run: the check can stop before writing one
@@ -201,15 +210,19 @@ completeness_of() {
         END { if (n == 0) print "NOT_CHECKED"; else if (bad) print v; else print "COMPLETE" }' "$SUMMARY"
 }
 
-# State of the ingestion job: COMPLETED, FAILED, RUNNING or NOT_FOUND
+# State of the ingestion job of a folder: COMPLETED, FAILED, RUNNING, NOT_FOUND, ERROR, or
+# OTHER_FOLDER when the job of that name was made for another folder (DATASET_ABC and
+# DATASET_AbC give the same job name): the DATASET_FOLDER of the job must match exactly
 job_state() {
-    local job="$1" out
+    local folder="$1" job="$2" out
     if ! out=$(kubectl -n "$NAMESPACE" get job --request-timeout=20s \
-            -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}' -- "$job" 2>&1); then
+            -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}FOLDER={.spec.template.spec.containers[*].env[?(@.name=="DATASET_FOLDER")].value}{"\n"}' \
+            -- "$job" 2>&1); then
         if grep -q 'NotFound' <<< "$out"; then echo "NOT_FOUND"; else echo "ERROR"; fi
         return
     fi
-    if grep -qx 'Complete=True' <<< "$out"; then echo "COMPLETED"
+    if ! grep -qxF "FOLDER=${folder}" <<< "$out"; then echo "OTHER_FOLDER"
+    elif grep -qx 'Complete=True' <<< "$out"; then echo "COMPLETED"
     elif grep -qx 'Failed=True' <<< "$out"; then echo "FAILED"
     else echo "RUNNING"
     fi
@@ -220,7 +233,8 @@ job_state() {
 # Prints "closed" or "already"; exits non-zero on error. So that a wrong id in the list
 # cannot close someone else's ticket, the conversation must be in the mailbox
 # TICKET_MAILBOX_ID, and every folder must be named in its subject or one of its threads
-# (submit_dataset.sh's "validation successful" reply names the folder).
+# (submit_dataset.sh's "validation successful" reply names the folder; drafts and internal
+# notes do not count).
 close_conversation() {
     TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$INGESTED_TAG" "$@" <<'PY'
 import json, re, sys
@@ -243,25 +257,30 @@ try:
     status = conv.get("status")
     if status not in ("active", "pending", "closed"):
         raise t.TicketError(f"has status '{status}'; not changed")
-    threads = [x for x in (conv.get("_embedded") or {}).get("threads", []) if isinstance(x, dict)]
+    # Only sent messages count: not drafts, and not internal notes
+    threads = [x for x in (conv.get("_embedded") or {}).get("threads", [])
+               if isinstance(x, dict) and x.get("type") in ("customer", "message") and x.get("state") != "draft"]
     text = "\n".join([str(conv.get("subject") or "")] + [str(x.get("body") or "") for x in threads])
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
     missing = [f for f in folders
-               if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-])", text)]
+               if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", text)]
     if missing:
         raise t.TicketError(f"does not mention {', '.join(missing)} in its subject or threads "
                             "(wrong conversation id?); not changed")
     tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
-    names = {(x.get("name", "") if isinstance(x, dict) else str(x)).casefold() for x in tags}
+    names = {str((x.get("name") if isinstance(x, dict) else x) or "").casefold() for x in tags}
     has_tag = tag.casefold() in names
     if status == "closed" and has_tag:
         print("already")
         sys.exit(0)
     if not has_tag:
         t.add_tags(s, cid, [tag], keep_existing=True)
-    t._request(s, "PUT", f"/api/conversations/{cid}", {"status": "closed", "byUser": int(s["user_id"])})
+    try:
+        t._request(s, "PUT", f"/api/conversations/{cid}", {"status": "closed", "byUser": int(s["user_id"])})
+    except Exception as e:
+        raise t.TicketError(f"the tag '{tag}' is on it, but closing it failed: {e}") from e
     print("closed")
-except (t.TicketError, ValueError) as e:
+except Exception as e:  # any failure: report it, the ticket is retried on the next run
     print(f"conversation #{cid}: {e}", file=sys.stderr)
     sys.exit(1)
 PY
@@ -284,7 +303,7 @@ for i in "${!FOLDERS[@]}"; do
     # Job name as made by bpctl render: the folder in lower case, '_' replaced by '-'
     job=$(tr '[:upper:]' '[:lower:]' <<< "${folder//_/-}")
     completeness=$(completeness_of "$folder")
-    jstate=$(job_state "$job")
+    jstate=$(job_state "$folder" "$job")
     echo "== ${folder} (conversation #${conv}): check=${completeness}, job ${job}=${jstate}"
     if [[ "$completeness" == "COMPLETE" && "$jstate" == "COMPLETED" ]]; then
         INGESTED_OK[i]=1
@@ -335,7 +354,7 @@ for i in "${!FOLDERS[@]}"; do
             CLOSED+=("$label")
         fi
     else
-        echo "[-] conversation #${conv} was NOT changed." >&2
+        echo "[-] conversation #${conv} was NOT closed." >&2
         TICKET_FAILED+=("$label")
     fi
 done
@@ -360,7 +379,7 @@ else
     echo "=========================================================================="
     print_list "Tagged '${INGESTED_TAG}' and closed" "+" ${CLOSED[@]+"${CLOSED[@]}"}
     print_list "Already closed with the tag" "+" ${ALREADY[@]+"${ALREADY[@]}"}
-    print_list "Ingested, but the conversation was NOT changed (refused or API error, see above)" "-" ${TICKET_FAILED[@]+"${TICKET_FAILED[@]}"}
+    print_list "Ingested, but the conversation was NOT closed (refused or API error, see above)" "-" ${TICKET_FAILED[@]+"${TICKET_FAILED[@]}"}
 fi
 print_list "Not (yet) ingested" "-" ${NOT_DONE[@]+"${NOT_DONE[@]}"}
 print_list "Conversation left open: another of its datasets is not ingested or its line is invalid" "-" ${HELD[@]+"${HELD[@]}"}
