@@ -46,7 +46,6 @@ usage() {
 }
 
 DRY_RUN=0
-API_KEY=""
 OUTDIR="check_complete"
 LIST_FILE=""
 while [[ $# -gt 0 ]]; do
@@ -83,7 +82,9 @@ fi
 
 # The ticket API key is given only to the python3 call that updates the tickets: take it
 # out of the environment before any other program (kubectl, the completeness check) runs
-API_KEY="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
+# (unset first: an inherited, exported variable of the same name would stay exported)
+unset ticket_key
+ticket_key="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
 unset TICKET_API_KEY TICKET_PASSWORD
 
 export KUBECONFIG="${KUBECONFIG:-$HOME/.sda/kubeconfig_bp.yaml}"
@@ -98,11 +99,11 @@ if [[ $DRY_RUN -eq 0 ]]; then
         exit 1
     fi
     export TICKET_MAILBOX_ID="${TICKET_MAILBOX_ID:-2}"
-    if [[ -z "$API_KEY" ]]; then
+    if [[ -z "$ticket_key" ]]; then
         command -v vault >/dev/null 2>&1 || { echo "[-] Error: TICKET_API_KEY is not set and vault is not installed." >&2; exit 1; }
         export VAULT_ADDR="${VAULT_ADDR:-https://vault.nbis.se}"
         echo "[+] TICKET_API_KEY is not set, reading it from vault..."
-        if ! API_KEY=$(vault kv get -field=apikey bp-secrets/bp-tickets) || [[ -z "$API_KEY" ]]; then
+        if ! ticket_key=$(vault kv get -field=apikey bp-secrets/bp-tickets) || [[ -z "$ticket_key" ]]; then
             echo "[-] Error: could not read TICKET_API_KEY from vault (bp-secrets/bp-tickets)." >&2
             exit 1
         fi
@@ -131,9 +132,13 @@ while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" ]]; do
     line_no=$((line_no + 1))
     folder=$(trim "${folder:-}"); folder="${folder%$'\r'}"
     conv=$(trim "${conv:-}"); conv="${conv%$'\r'}"
-    if [[ -z "$folder" || "$folder" == \#* ]]; then folder=""; continue; fi
+    # Skip empty lines and comments (a line with only a conversation id is invalid, below)
+    if [[ ( -z "$folder" && -z "$conv" ) || "$folder" == \#* ]]; then folder=""; continue; fi
     # One spelling per conversation (00123 and 123 are the same ticket)
-    [[ "$conv" =~ ^[0-9]{1,18}$ ]] && conv=$((10#$conv))
+    if [[ "$conv" =~ ^[0-9]+$ ]]; then
+        conv="${conv#"${conv%%[!0]*}"}"
+        conv="${conv:-0}"
+    fi
     # The folder name becomes a kubectl argument: allow only plain names
     if [[ ! "$folder" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
         echo "[-] Line ${line_no}: DATASET_FOLDER '${folder}' is not a valid folder name. Skipping." >&2
@@ -212,7 +217,7 @@ job_state() {
 # Prints "closed" or "already"; exits non-zero on error. The conversation must be in the
 # mailbox TICKET_MAILBOX_ID, so a wrong id in the list cannot close a ticket of another mailbox.
 close_conversation() {
-    TICKET_API_KEY="$API_KEY" python3 -I - "$BATCH_SUBMIT_DIR" "$1" "$INGESTED_TAG" <<'PY'
+    TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$1" "$INGESTED_TAG" <<'PY'
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
 import send_email_through_bptickets as t
@@ -225,6 +230,9 @@ try:
     mailbox = conv.get("mailboxId")
     if mailbox is None or str(mailbox) != s["mailbox_id"]:
         raise t.TicketError(f"is in mailbox {mailbox}, not {s['mailbox_id']} (TICKET_MAILBOX_ID); not changed")
+    state = conv.get("state")
+    if state not in (None, "published"):
+        raise t.TicketError(f"has state '{state}' (deleted or draft); not changed")
     status = conv.get("status")
     if status not in ("active", "pending", "closed"):
         raise t.TicketError(f"has status '{status}'; not changed")
