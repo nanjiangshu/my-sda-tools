@@ -131,35 +131,43 @@ BAD=()
 BLOCKED_CONVS=" "
 BLOCK_ALL=0
 line_no=0
-# The last line may have no newline: read still sets the fields, so process it too
-while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" || -n "${conv:-}" ]]; do
+# Only blank lines and comments are skipped; every other line is validated. The last line
+# may have no newline: read still sets it, so it is processed too.
+while IFS= read -r line || [[ -n "${line:-}" ]]; do
     line_no=$((line_no + 1))
-    folder=$(trim "${folder:-}"); folder="${folder%$'\r'}"
-    conv=$(trim "${conv:-}"); conv="${conv%$'\r'}"
-    # Skip empty lines and comments (a line with only a conversation id is invalid, below)
-    if [[ ( -z "$folder" && -z "$conv" ) || "$folder" == \#* ]]; then folder=""; continue; fi
-    # One spelling per conversation (00123 and 123 are the same ticket)
-    if [[ "$conv" =~ ^[0-9]+$ ]]; then
-        conv="${conv#"${conv%%[!0]*}"}"
-        conv="${conv:-0}"
+    line="${line%$'\r'}"
+    if [[ -z "$(trim "$line")" || "$(trim "$line")" == \#* ]]; then line=""; continue; fi
+    IFS='|' read -r folder conv _ <<< "$line"
+    line=""
+    folder=$(trim "${folder:-}")
+    conv=$(trim "${conv:-}")
+    # The conversation id first: a line whose conversation is unknown blocks every close,
+    # since it may belong to any conversation of the list
+    if [[ ! "$conv" =~ ^[0-9]+$ ]]; then
+        echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is missing or not a number. Skipping." >&2
+        BAD+=("${folder} (line ${line_no}: missing or invalid CONVERSATION_ID)")
+        BLOCK_ALL=1
+        continue
     fi
-    # The folder name becomes a kubectl argument: allow only plain names
+    # One spelling per conversation (00123 and 123 are the same ticket)
+    conv="${conv#"${conv%%[!0]*}"}"
+    conv="${conv:-0}"
+    if [[ ${#conv} -gt 18 ]]; then
+        echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is too long. Skipping." >&2
+        BAD+=("${folder} (line ${line_no}: invalid CONVERSATION_ID)")
+        BLOCK_ALL=1
+        continue
+    fi
+    # The folder name becomes a kubectl argument: allow only plain names. A line with a bad
+    # folder holds its conversation: one of its datasets cannot be checked
     if [[ ! "$folder" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
         echo "[-] Line ${line_no}: DATASET_FOLDER '${folder}' is not a valid folder name. Skipping." >&2
         BAD+=("${folder} (line ${line_no}: invalid DATASET_FOLDER)")
-        [[ "$conv" =~ ^[0-9]+$ ]] && BLOCKED_CONVS+="$conv "
-        folder=""; continue
-    fi
-    if [[ ! "$conv" =~ ^[0-9]{1,18}$ ]]; then
-        echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is missing or not a number. Skipping." >&2
-        BAD+=("${folder} (line ${line_no}: missing or invalid CONVERSATION_ID)")
-        # The conversation this line belongs to is unknown: no conversation may be closed
-        BLOCK_ALL=1
-        folder=""; continue
+        BLOCKED_CONVS+="$conv "
+        continue
     fi
     FOLDERS+=("$folder")
     CONVS+=("$conv")
-    folder=""
 done < "$LIST_FILE"
 
 if [[ ${#FOLDERS[@]} -eq 0 ]]; then
@@ -230,7 +238,8 @@ job_state() {
 # notes do not count).
 close_conversation() {
     TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$INGESTED_TAG" "$@" <<'PY'
-import html, json, re, sys
+import json, re, sys
+from html.parser import HTMLParser
 sys.path.insert(0, sys.argv[1])
 import send_email_through_bptickets as t
 
@@ -253,8 +262,24 @@ try:
     # Only sent messages count: not drafts, and not internal notes
     threads = [x for x in (conv.get("_embedded") or {}).get("threads", [])
                if isinstance(x, dict) and x.get("type") in ("customer", "message") and x.get("state") != "draft"]
-    # Visible text only: a folder name inside an HTML tag (e.g. a link target) does not count
-    bodies = [html.unescape(re.sub(r"<[^>]*>", " ", str(x.get("body") or ""))) for x in threads]
+    # Visible text only: names inside tags (e.g. a link target), attributes or comments do not
+    # count. Inline tags join their text (<b>A</b>.v2 is "A.v2"); block tags separate it.
+    class Text(HTMLParser):
+        BLOCK = {"p", "br", "div", "li", "ul", "ol", "tr", "td", "th", "table", "blockquote",
+                 "h1", "h2", "h3", "h4", "h5", "h6", "hr", "pre"}
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts = []
+        def handle_starttag(self, tag, attrs):
+            if tag in self.BLOCK: self.parts.append("\n")
+        handle_endtag = lambda self, tag: self.handle_starttag(tag, None)
+        def handle_data(self, data): self.parts.append(data)
+    def visible(body):
+        parser = Text()
+        parser.feed(body)
+        parser.close()
+        return "".join(parser.parts)
+    bodies = [visible(str(x.get("body") or "")) for x in threads]
     text = "\n".join([str(conv.get("subject") or "")] + bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
     missing = [f for f in folders
