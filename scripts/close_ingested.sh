@@ -81,6 +81,11 @@ if [[ ${#missing[@]} -gt 0 ]]; then
     exit 1
 fi
 
+# The ticket API key is given only to the python3 call that updates the tickets: take it
+# out of the environment before any other program (kubectl, the completeness check) runs
+API_KEY="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
+unset TICKET_API_KEY TICKET_PASSWORD
+
 export KUBECONFIG="${KUBECONFIG:-$HOME/.sda/kubeconfig_bp.yaml}"
 if ! kubectl -n "$NAMESPACE" get jobs --request-timeout=20s >/dev/null 2>&1; then
     echo "[-] Error: 'kubectl -n ${NAMESPACE} get jobs' failed with KUBECONFIG '${KUBECONFIG}' (expired credentials, VPN, wrong file?)." >&2
@@ -93,9 +98,6 @@ if [[ $DRY_RUN -eq 0 ]]; then
         exit 1
     fi
     export TICKET_MAILBOX_ID="${TICKET_MAILBOX_ID:-2}"
-    # The key is given only to the python3 call that updates the tickets, not exported to
-    # the completeness check or kubectl
-    API_KEY="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
     if [[ -z "$API_KEY" ]]; then
         command -v vault >/dev/null 2>&1 || { echo "[-] Error: TICKET_API_KEY is not set and vault is not installed." >&2; exit 1; }
         export VAULT_ADDR="${VAULT_ADDR:-https://vault.nbis.se}"
@@ -122,19 +124,24 @@ trim() {
 FOLDERS=()
 CONVS=()
 BAD=()
+# Conversations with a rejected line: never closed, a dataset of theirs may be missing
+BLOCKED_CONVS=" "
 line_no=0
 while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" ]]; do
     line_no=$((line_no + 1))
     folder=$(trim "${folder:-}"); folder="${folder%$'\r'}"
     conv=$(trim "${conv:-}"); conv="${conv%$'\r'}"
     if [[ -z "$folder" || "$folder" == \#* ]]; then folder=""; continue; fi
+    # One spelling per conversation (00123 and 123 are the same ticket)
+    [[ "$conv" =~ ^[0-9]{1,18}$ ]] && conv=$((10#$conv))
     # The folder name becomes a kubectl argument: allow only plain names
     if [[ ! "$folder" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
         echo "[-] Line ${line_no}: DATASET_FOLDER '${folder}' is not a valid folder name. Skipping." >&2
         BAD+=("${folder} (line ${line_no}: invalid DATASET_FOLDER)")
+        [[ "$conv" =~ ^[0-9]+$ ]] && BLOCKED_CONVS+="$conv "
         folder=""; continue
     fi
-    if [[ ! "$conv" =~ ^[0-9]+$ ]]; then
+    if [[ ! "$conv" =~ ^[0-9]{1,18}$ ]]; then
         echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is missing or not a number. Skipping." >&2
         BAD+=("${folder} (line ${line_no}: missing or invalid CONVERSATION_ID)")
         folder=""; continue
@@ -160,7 +167,11 @@ trap 'rm -f "$check_list"' EXIT
 printf '%s\n' "${FOLDERS[@]}" > "$check_list"
 SUMMARY="$OUTDIR/summary.tsv"
 # Never read a summary left over from an earlier run: the check can stop before writing one
-rm -f "$SUMMARY"
+/bin/rm -f "$SUMMARY"
+if [[ -e "$SUMMARY" ]]; then
+    echo "[-] Error: cannot remove the old ${SUMMARY}. No ticket was changed." >&2
+    exit 1
+fi
 # Exit code 1 means some dataset is not complete (or an error): the verdicts are in the summary
 check_rc=0
 bash "$CHECK_SCRIPT" -o "$OUTDIR" -l "$check_list" < /dev/null || check_rc=$?
@@ -212,12 +223,15 @@ try:
     _, raw = t._request(s, "GET", f"/api/conversations/{cid}?embed=tags")
     conv = json.loads(raw)
     mailbox = conv.get("mailboxId")
-    if mailbox is not None and str(mailbox) != s["mailbox_id"]:
+    if mailbox is None or str(mailbox) != s["mailbox_id"]:
         raise t.TicketError(f"is in mailbox {mailbox}, not {s['mailbox_id']} (TICKET_MAILBOX_ID); not changed")
+    status = conv.get("status")
+    if status not in ("active", "pending", "closed"):
+        raise t.TicketError(f"has status '{status}'; not changed")
     tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
     names = {(x.get("name", "") if isinstance(x, dict) else str(x)).casefold() for x in tags}
     has_tag = tag.casefold() in names
-    if conv.get("status") == "closed" and has_tag:
+    if status == "closed" and has_tag:
         print("already")
         sys.exit(0)
     if not has_tag:
@@ -274,6 +288,10 @@ for i in "${!FOLDERS[@]}"; do
         [[ "${INGESTED_OK[j]}" -eq 1 ]] || pending+=("${FOLDERS[$j]}")
     done
     label="$(echo "${folders[@]}" | tr ' ' ',') (conversation #${conv})"
+    if [[ "$BLOCKED_CONVS" == *" $conv "* ]]; then
+        HELD+=("${label}: another line of this conversation is invalid")
+        continue
+    fi
     if [[ ${#pending[@]} -gt 0 ]]; then
         # Only report the conversation as held if some of its datasets are done
         if [[ ${#pending[@]} -lt ${#folders[@]} ]]; then
@@ -313,7 +331,7 @@ echo "==========================================================================
 if [[ $DRY_RUN -eq 1 ]]; then
     echo " DRY RUN summary (no ticket was changed)"
     echo "=========================================================================="
-    print_list "Ingested, would be tagged '${INGESTED_TAG}' and closed" "+" ${READY[@]+"${READY[@]}"}
+    print_list "Ingested, would be tagged '${INGESTED_TAG}' and closed (ticket state not read)" "+" ${READY[@]+"${READY[@]}"}
 else
     echo " Summary"
     echo "=========================================================================="
@@ -322,7 +340,7 @@ else
     print_list "Ingested, but updating the conversation FAILED" "-" ${TICKET_FAILED[@]+"${TICKET_FAILED[@]}"}
 fi
 print_list "Not (yet) ingested" "-" ${NOT_DONE[@]+"${NOT_DONE[@]}"}
-print_list "Conversation left open: another dataset of it is not ingested yet" "-" ${HELD[@]+"${HELD[@]}"}
+print_list "Conversation left open: another of its datasets is not ingested or its line is invalid" "-" ${HELD[@]+"${HELD[@]}"}
 print_list "Invalid lines" "-" ${BAD[@]+"${BAD[@]}"}
 
 if [[ ${#NOT_DONE[@]} -gt 0 || ${#TICKET_FAILED[@]} -gt 0 || ${#BAD[@]} -gt 0 ]]; then
