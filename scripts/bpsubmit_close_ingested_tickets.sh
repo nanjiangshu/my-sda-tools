@@ -9,6 +9,13 @@
 
 set -uo pipefail
 
+# The ticket API key is given only to the python3 call that updates the tickets: take it
+# out of the environment before any other program (kubectl, the completeness check) runs
+# (unset first: an inherited, exported variable of the same name would stay exported)
+unset ticket_key
+ticket_key="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
+unset TICKET_API_KEY TICKET_PASSWORD
+
 INGESTED_TAG="ingested"
 NAMESPACE="sda-prod"
 SCRIPT_PATH=$(cd "$(dirname "$0")" && pwd)
@@ -35,7 +42,7 @@ usage() {
     echo "  with the tag is left alone. A conversation is not changed if it is outside"
     echo "  TICKET_MAILBOX_ID (default 2), or if its subject and threads do not name every"
     echo "  dataset folder listed for it (the 'validation successful' reply names the folder)."
-    echo "  OUTDIR/summary.tsv is replaced on every run; only one run at a time may use an OUTDIR."
+    echo "  Each run writes the completeness check to a new folder OUTDIR/run.XXXXXX."
     echo ""
     echo "  Environment: CHECK_SCRIPT (default ${CHECK_SCRIPT}),"
     echo "  BATCH_SUBMIT_DIR, the sda-bpctl folder with send_email_through_bptickets.py (default"
@@ -82,13 +89,6 @@ if [[ ${#missing[@]} -gt 0 ]]; then
     exit 1
 fi
 
-# The ticket API key is given only to the python3 call that updates the tickets: take it
-# out of the environment before any other program (kubectl, the completeness check) runs
-# (unset first: an inherited, exported variable of the same name would stay exported)
-unset ticket_key
-ticket_key="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
-unset TICKET_API_KEY TICKET_PASSWORD
-
 export KUBECONFIG="${KUBECONFIG:-$HOME/.sda/kubeconfig_bp.yaml}"
 if ! kubectl -n "$NAMESPACE" get jobs --request-timeout=20s >/dev/null 2>&1; then
     echo "[-] Error: 'kubectl -n ${NAMESPACE} get jobs' failed with KUBECONFIG '${KUBECONFIG}' (expired credentials, VPN, wrong file?)." >&2
@@ -129,6 +129,7 @@ CONVS=()
 BAD=()
 # Conversations with a rejected line: never closed, a dataset of theirs may be missing
 BLOCKED_CONVS=" "
+BLOCK_ALL=0
 line_no=0
 # The last line may have no newline: read still sets the fields, so process it too
 while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" || -n "${conv:-}" ]]; do
@@ -152,6 +153,8 @@ while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" || -n "${conv:-}" ]];
     if [[ ! "$conv" =~ ^[0-9]{1,18}$ ]]; then
         echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is missing or not a number. Skipping." >&2
         BAD+=("${folder} (line ${line_no}: missing or invalid CONVERSATION_ID)")
+        # The conversation this line belongs to is unknown: no conversation may be closed
+        BLOCK_ALL=1
         folder=""; continue
     fi
     FOLDERS+=("$folder")
@@ -170,27 +173,17 @@ fi
 echo "=========================================================================="
 echo " [batch] Checking completeness of ${#FOLDERS[@]} dataset(s) (output: ${OUTDIR})"
 echo "=========================================================================="
-# One run at a time per OUTDIR: two runs would read each other's summary.tsv
+# Every run checks into its own new folder, so neither a summary.tsv left from an earlier
+# run nor one written by another run at the same time can be read
 mkdir -p "$OUTDIR" || exit 1
-LOCK_DIR="$OUTDIR/.bpsubmit_close_ingested_tickets.lock"
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    echo "[-] Error: another run is using ${OUTDIR} (lock ${LOCK_DIR}). If no run is active, remove the lock: rmdir '${LOCK_DIR}'" >&2
-    exit 1
-fi
-check_list=""
-trap '/bin/rm -f "$check_list"; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
-check_list=$(mktemp "${TMPDIR:-/tmp}/bpsubmit_close_ingested_tickets.XXXXXX") || exit 1
+RUN_DIR=$(mktemp -d "$OUTDIR/run.XXXXXX") || exit 1
+echo "[+] Completeness check output: ${RUN_DIR}"
+check_list="$RUN_DIR/datasets.txt"
 printf '%s\n' "${FOLDERS[@]}" > "$check_list"
-SUMMARY="$OUTDIR/summary.tsv"
-# Never read a summary left over from an earlier run: the check can stop before writing one
-/bin/rm -f "$SUMMARY"
-if [[ -e "$SUMMARY" ]]; then
-    echo "[-] Error: cannot remove the old ${SUMMARY}. No ticket was changed." >&2
-    exit 1
-fi
+SUMMARY="$RUN_DIR/summary.tsv"
 # Exit code 1 means some dataset is not complete (or an error): the verdicts are in the summary
 check_rc=0
-bash "$CHECK_SCRIPT" -o "$OUTDIR" -l "$check_list" < /dev/null || check_rc=$?
+bash "$CHECK_SCRIPT" -o "$RUN_DIR" -l "$check_list" < /dev/null || check_rc=$?
 if [[ $check_rc -gt 1 || ! -s "$SUMMARY" ]]; then
     echo "[-] Error: the completeness check failed (exit code ${check_rc}) or wrote no ${SUMMARY}. No ticket was changed." >&2
     exit 1
@@ -237,7 +230,7 @@ job_state() {
 # notes do not count).
 close_conversation() {
     TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$INGESTED_TAG" "$@" <<'PY'
-import json, re, sys
+import html, json, re, sys
 sys.path.insert(0, sys.argv[1])
 import send_email_through_bptickets as t
 
@@ -260,7 +253,9 @@ try:
     # Only sent messages count: not drafts, and not internal notes
     threads = [x for x in (conv.get("_embedded") or {}).get("threads", [])
                if isinstance(x, dict) and x.get("type") in ("customer", "message") and x.get("state") != "draft"]
-    text = "\n".join([str(conv.get("subject") or "")] + [str(x.get("body") or "") for x in threads])
+    # Visible text only: a folder name inside an HTML tag (e.g. a link target) does not count
+    bodies = [html.unescape(re.sub(r"<[^>]*>", " ", str(x.get("body") or ""))) for x in threads]
+    text = "\n".join([str(conv.get("subject") or "")] + bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
     missing = [f for f in folders
                if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", text)]
@@ -270,9 +265,14 @@ try:
     tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
     names = {str((x.get("name") if isinstance(x, dict) else x) or "").casefold() for x in tags}
     has_tag = tag.casefold() in names
-    if status == "closed" and has_tag:
-        print("already")
-        sys.exit(0)
+    if has_tag:
+        if status == "closed":
+            print("already")
+            sys.exit(0)
+        # Tagged before, open again: the uploader wrote back after ingestion (or an earlier
+        # close failed). Someone has to read it: never close it again automatically.
+        raise t.TicketError(f"already has the tag '{tag}' but is {status} again (uploader replied?); "
+                            "not closed again, check it by hand")
     if not has_tag:
         t.add_tags(s, cid, [tag], keep_existing=True)
     try:
@@ -330,6 +330,10 @@ for i in "${!FOLDERS[@]}"; do
         [[ "${INGESTED_OK[j]}" -eq 1 ]] || pending+=("${FOLDERS[$j]}")
     done
     label="$(echo "${folders[@]}" | tr ' ' ',') (conversation #${conv})"
+    if [[ $BLOCK_ALL -eq 1 ]]; then
+        HELD+=("${label}: a line of the list has an invalid CONVERSATION_ID, so nothing is closed")
+        continue
+    fi
     if [[ "$BLOCKED_CONVS" == *" $conv "* ]]; then
         HELD+=("${label}: another line of this conversation is invalid")
         continue
