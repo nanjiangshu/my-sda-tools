@@ -32,7 +32,9 @@ usage() {
     echo "  job in ${NAMESPACE} is Complete. When every dataset listed for a conversation is"
     echo "  ingested, the tag '${INGESTED_TAG}' is added to the conversation and it is closed,"
     echo "  without a reply (the uploader gets no email). A conversation that is already closed"
-    echo "  with the tag is left alone; one outside TICKET_MAILBOX_ID (default 2) is not changed."
+    echo "  with the tag is left alone. A conversation is not changed if it is outside"
+    echo "  TICKET_MAILBOX_ID (default 2), or if its subject and threads do not name every"
+    echo "  dataset folder listed for it (the 'validation successful' reply names the folder)."
     echo "  OUTDIR/summary.tsv is replaced on every run."
     echo ""
     echo "  Environment: CHECK_SCRIPT (default ${CHECK_SCRIPT}),"
@@ -167,7 +169,7 @@ fi
 echo "=========================================================================="
 echo " [batch] Checking completeness of ${#FOLDERS[@]} dataset(s) (output: ${OUTDIR})"
 echo "=========================================================================="
-check_list=$(mktemp "${TMPDIR:-/tmp}/close_ingested.XXXXXX") || exit 1
+check_list=$(mktemp "${TMPDIR:-/tmp}/bpsubmit_close_ingested_tickets.XXXXXX") || exit 1
 trap 'rm -f "$check_list"' EXIT
 printf '%s\n' "${FOLDERS[@]}" > "$check_list"
 SUMMARY="$OUTDIR/summary.tsv"
@@ -213,20 +215,25 @@ job_state() {
     fi
 }
 
-# Add the tag to a conversation (keeping its tags) and close it.
-# Prints "closed" or "already"; exits non-zero on error. The conversation must be in the
-# mailbox TICKET_MAILBOX_ID, so a wrong id in the list cannot close a ticket of another mailbox.
+# Add the tag to a conversation (keeping its tags) and close it. Arguments: conversation id,
+# then the dataset folders listed for it.
+# Prints "closed" or "already"; exits non-zero on error. So that a wrong id in the list
+# cannot close someone else's ticket, the conversation must be in the mailbox
+# TICKET_MAILBOX_ID, and every folder must be named in its subject or one of its threads
+# (submit_dataset.sh's "validation successful" reply names the folder).
 close_conversation() {
-    TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$1" "$INGESTED_TAG" <<'PY'
-import json, os, sys
+    TICKET_API_KEY="$ticket_key" python3 -I - "$BATCH_SUBMIT_DIR" "$INGESTED_TAG" "$@" <<'PY'
+import json, re, sys
 sys.path.insert(0, sys.argv[1])
 import send_email_through_bptickets as t
 
-cid, tag = int(sys.argv[2]), sys.argv[3]
+tag, cid, folders = sys.argv[2], int(sys.argv[3]), sys.argv[4:]
 s = t.get_settings(require_send=True)
 try:
-    _, raw = t._request(s, "GET", f"/api/conversations/{cid}?embed=tags")
+    _, raw = t._request(s, "GET", f"/api/conversations/{cid}?embed=threads,tags")
     conv = json.loads(raw)
+    if not isinstance(conv, dict):
+        raise t.TicketError("cannot read the conversation")
     mailbox = conv.get("mailboxId")
     if mailbox is None or str(mailbox) != s["mailbox_id"]:
         raise t.TicketError(f"is in mailbox {mailbox}, not {s['mailbox_id']} (TICKET_MAILBOX_ID); not changed")
@@ -236,6 +243,14 @@ try:
     status = conv.get("status")
     if status not in ("active", "pending", "closed"):
         raise t.TicketError(f"has status '{status}'; not changed")
+    threads = [x for x in (conv.get("_embedded") or {}).get("threads", []) if isinstance(x, dict)]
+    text = "\n".join([str(conv.get("subject") or "")] + [str(x.get("body") or "") for x in threads])
+    # The whole folder name: DATASET_AAA must not match DATASET_AAAB
+    missing = [f for f in folders
+               if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-])", text)]
+    if missing:
+        raise t.TicketError(f"does not mention {', '.join(missing)} in its subject or threads "
+                            "(wrong conversation id?); not changed")
     tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
     names = {(x.get("name", "") if isinstance(x, dict) else str(x)).casefold() for x in tags}
     has_tag = tag.casefold() in names
@@ -311,7 +326,7 @@ for i in "${!FOLDERS[@]}"; do
         READY+=("$label")
         continue
     fi
-    if result=$(close_conversation "$conv" < /dev/null); then
+    if result=$(close_conversation "$conv" "${folders[@]}" < /dev/null); then
         if [[ "$result" == "already" ]]; then
             echo "   conversation #${conv} was already closed with the tag '${INGESTED_TAG}'."
             ALREADY+=("$label")
@@ -320,7 +335,7 @@ for i in "${!FOLDERS[@]}"; do
             CLOSED+=("$label")
         fi
     else
-        echo "[-] updating conversation #${conv} FAILED." >&2
+        echo "[-] conversation #${conv} was NOT changed." >&2
         TICKET_FAILED+=("$label")
     fi
 done
@@ -345,7 +360,7 @@ else
     echo "=========================================================================="
     print_list "Tagged '${INGESTED_TAG}' and closed" "+" ${CLOSED[@]+"${CLOSED[@]}"}
     print_list "Already closed with the tag" "+" ${ALREADY[@]+"${ALREADY[@]}"}
-    print_list "Ingested, but updating the conversation FAILED" "-" ${TICKET_FAILED[@]+"${TICKET_FAILED[@]}"}
+    print_list "Ingested, but the conversation was NOT changed (refused or API error, see above)" "-" ${TICKET_FAILED[@]+"${TICKET_FAILED[@]}"}
 fi
 print_list "Not (yet) ingested" "-" ${NOT_DONE[@]+"${NOT_DONE[@]}"}
 print_list "Conversation left open: another of its datasets is not ingested or its line is invalid" "-" ${HELD[@]+"${HELD[@]}"}
