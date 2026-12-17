@@ -310,8 +310,9 @@ try:
     if any(x.get("state") not in (None, "published") for x in all_threads):
         raise t.TicketError("has a draft or unpublished thread; left open")
     # The newest message must be a reply sent by an agent: a newer message of the uploader
-    # (a question, or a thanks) or an internal note is for a person to read
-    talk = [x for x in all_threads if x.get("type") in ("customer", "message", "note")]
+    # (a question, or a thanks), an internal note or any other kind of thread (e.g. chat) is
+    # for a person to read. Only lineitems (status changes, assignments) are not messages.
+    talk = [x for x in all_threads if x.get("type") != "lineitem"]
     talk.sort(key=lambda x: (str(x.get("createdAt") or ""), int(x.get("id") or 0) if str(x.get("id") or "").isdigit() else 0))
     if not talk or talk[-1].get("type") != "message":
         last = talk[-1].get("type") if talk else "none"
@@ -365,11 +366,20 @@ try:
     bodies = [visible(str(x.get("body") or "")) for x in threads]
     text = "\n".join(bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
-    missing = [f for f in folders
-               if not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-])", text)]
+    def names(f, txt):
+        return re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-])", txt)
+    missing = [f for f in folders if not names(f, text)]
     if missing:
         raise t.TicketError(f"no reply sent by an agent names {', '.join(missing)} "
                             "(wrong conversation id?); left open")
+    # After the first agent reply that names a dataset (the validation reply), only agent
+    # replies may follow: anything the uploader (or anyone else) wrote since then, even if an
+    # agent answered it, may be a request that is still pending
+    first = next(i for i, x in enumerate(talk) if x in threads
+                 and any(names(f, visible(str(x.get("body") or ""))) for f in folders))
+    later = [x.get("type") for x in talk[first + 1:] if x.get("type") != "message"]
+    if later:
+        raise t.TicketError(f"has threads after the reply that names the dataset ({', '.join(later)}); left open")
     names = tag_names(conv)
     if names is None:
         raise t.TicketError("its tags cannot be read; left open")
