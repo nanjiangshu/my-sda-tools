@@ -40,9 +40,11 @@ usage() {
     echo "  ingested, the tag '${INGESTED_TAG}' is added to the conversation and it is closed,"
     echo "  without a reply (the uploader gets no email). A conversation that is already closed"
     echo "  with the tag is left alone. A conversation is not changed if it is outside"
-    echo "  TICKET_MAILBOX_ID (default 2), if no reply sent by an agent names every dataset"
-    echo "  folder listed for it (the 'validation successful' reply names the folder), or if it"
-    echo "  changes while it is checked. When in doubt, a ticket is left open."
+    echo "  TICKET_MAILBOX_ID (default 2); unless, for every dataset folder listed for it, an"
+    echo "  agent reply names the folder and says it passed validation (the reply sent by"
+    echo "  submit_dataset.sh); if anything but agent replies came after the newest such reply"
+    echo "  (e.g. a question of the uploader), or a draft exists; or if it changes while it is"
+    echo "  checked. When in doubt, a ticket is left open."
     echo "  Each run writes the completeness check to a new folder OUTDIR/run.XXXXXX."
     echo ""
     echo "  Environment: CHECK_SCRIPT (default ${CHECK_SCRIPT}),"
@@ -257,7 +259,7 @@ job_state() {
 # then the dataset folders listed for it.
 # Prints "closed" or "already"; exits non-zero on error. So that a wrong id in the list
 # cannot close someone else's ticket, the conversation must be in the mailbox
-# TICKET_MAILBOX_ID, and every folder must be named in a reply sent by an agent
+# TICKET_MAILBOX_ID, and for every folder an agent reply must say that it passed validation
 # (submit_dataset.sh's "validation successful" reply names the folder). Whenever anything
 # is uncertain, the ticket is left open: it can always be closed by hand.
 close_conversation() {
@@ -389,23 +391,26 @@ try:
         parser.feed(body)
         parser.close()
         return "".join(parser.parts)
-    bodies = [visible(str(x.get("body") or "")) for x in threads]
-    text = "\n".join(bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
     def named(f, txt):
         return re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-])", txt)
-    missing = [f for f in folders if not named(f, text)]
+    # The validation reply of each folder: an agent reply that names it and says it passed
+    # validation (submit_dataset.sh: "... the folder <b>X</b> has successfully passed
+    # validation"). The latest one of each folder counts: an earlier "validation failed"
+    # reply and the uploader's answer to it come before it.
+    texts = [(x, visible(str(x.get("body") or ""))) for x in threads]
+    passed = lambda txt: re.search(r"\bpassed\s+(the\s+)?validation\b", txt, re.I)
+    missing = [f for f in folders if not any(named(f, txt) and passed(txt) for _, txt in texts)]
     if missing:
-        raise t.TicketError(f"no reply sent by an agent names {', '.join(missing)} "
-                            "(wrong conversation id?); left open")
-    # After the first agent reply that names a dataset (the validation reply), only agent
-    # replies may follow: anything the uploader (or anyone else) wrote since then, even if an
-    # agent answered it, may be a request that is still pending
-    first = next(i for i, x in enumerate(talk) if x in threads
-                 and any(named(f, visible(str(x.get("body") or ""))) for f in folders))
-    later = [x.get("type") for x in talk[first + 1:] if x.get("type") != "message"]
+        raise t.TicketError(f"no agent reply says that {', '.join(missing)} passed validation "
+                            "(wrong conversation id, or a reply worded differently); left open")
+    # After the newest of these replies only agent replies may follow: anything the uploader
+    # (or anyone else) wrote since then, even if an agent answered it, may still be pending
+    anchor = max(i for i, x in enumerate(talk)
+                 if any(x is y and passed(txt) and any(named(f, txt) for f in folders) for y, txt in texts))
+    later = [x.get("type") for x in talk[anchor + 1:] if x.get("type") != "message"]
     if later:
-        raise t.TicketError(f"has threads after the reply that names the dataset ({', '.join(later)}); left open")
+        raise t.TicketError(f"has threads after the reply that says the dataset passed validation ({', '.join(later)}); left open")
     before = snapshot(conv)
     again = read()
     if snapshot(again) != before or tag_names(again) != names:
