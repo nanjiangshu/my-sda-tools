@@ -71,6 +71,11 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$LIST_FILE" ]] || usage
 [[ -f "$LIST_FILE" ]] || { echo "[-] Error: List file '$LIST_FILE' not found." >&2; exit 1; }
+# bash drops NUL bytes when it reads a line, which could join two numbers: refuse such a file
+if [[ $(tr -d '\000' < "$LIST_FILE" | wc -c) -ne $(wc -c < "$LIST_FILE") ]]; then
+    echo "[-] Error: List file '$LIST_FILE' contains NUL bytes." >&2
+    exit 1
+fi
 
 # ------------------------------------------------------------------------------
 # Prerequisites
@@ -271,19 +276,24 @@ def read():
         raise t.TicketError("cannot read the conversation")
     return c
 
-def tag_names(c):
-    """The conversation's tags (casefolded); None if the response has no tag list."""
+def tag_list(c):
+    """The conversation's tag names as they are; None if the response has no valid tag list."""
     emb = c.get("_embedded") or {}
     if "tags" in c: tags = c.get("tags")
     elif "tags" in emb: tags = emb.get("tags")
     else: return None
     if not isinstance(tags, list): return None
-    names = set()
+    names = []
     for x in tags:
         name = x.get("name") if isinstance(x, dict) else x
         if not isinstance(name, str) or not name: return None
-        names.add(name.casefold())
+        names.append(name)
     return names
+
+def tag_names(c):
+    """The conversation's tags (casefolded); None if the response has no valid tag list."""
+    names = tag_list(c)
+    return None if names is None else {n.casefold() for n in names}
 
 def snapshot(c):
     """What must not change between the checks and the close: status, state, mailbox and
@@ -305,6 +315,19 @@ try:
     status = conv.get("status")
     if status not in ("active", "pending", "closed"):
         raise t.TicketError(f"has status '{status}'; not changed")
+    # Before the thread checks: a ticket already closed with the tag is done, whatever happened in it
+    names = tag_names(conv)
+    if names is None:
+        raise t.TicketError("its tags cannot be read; left open")
+    has_tag = tag.casefold() in names
+    if has_tag:
+        if status == "closed":
+            print("already")
+            sys.exit(0)
+        # Tagged before, open again: the uploader wrote back after ingestion (or an earlier
+        # close failed). Someone has to read it: never close it again automatically.
+        raise t.TicketError(f"already has the tag '{tag}' but is {status} again (uploader replied?); "
+                            "not closed again, check it by hand")
     all_threads = [x for x in (conv.get("_embedded") or {}).get("threads", []) if isinstance(x, dict)]
     # Any draft (an agent is writing a reply) means someone is working on it
     if any(x.get("state") not in (None, "published") for x in all_threads):
@@ -345,6 +368,9 @@ try:
             if tag in self.VOID: return
             self.stack.append((tag, hide))
         def handle_startendtag(self, tag, attrs):
+            # Browsers ignore the "/" of a non-void element (<div hidden/> opens a div)
+            if tag not in self.VOID:
+                return self.handle_starttag(tag, attrs)
             a = dict(attrs or [])
             style = re.sub(r"\s+", "", str(a.get("style") or "")).lower()
             hide = tag in self.HIDDEN or "hidden" in a or "display:none" in style or "visibility:hidden" in style
@@ -366,9 +392,9 @@ try:
     bodies = [visible(str(x.get("body") or "")) for x in threads]
     text = "\n".join(bodies)
     # The whole folder name: DATASET_AAA must not match DATASET_AAAB
-    def names(f, txt):
+    def named(f, txt):
         return re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(f) + r"(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-])", txt)
-    missing = [f for f in folders if not names(f, text)]
+    missing = [f for f in folders if not named(f, text)]
     if missing:
         raise t.TicketError(f"no reply sent by an agent names {', '.join(missing)} "
                             "(wrong conversation id?); left open")
@@ -376,27 +402,17 @@ try:
     # replies may follow: anything the uploader (or anyone else) wrote since then, even if an
     # agent answered it, may be a request that is still pending
     first = next(i for i, x in enumerate(talk) if x in threads
-                 and any(names(f, visible(str(x.get("body") or ""))) for f in folders))
+                 and any(named(f, visible(str(x.get("body") or ""))) for f in folders))
     later = [x.get("type") for x in talk[first + 1:] if x.get("type") != "message"]
     if later:
         raise t.TicketError(f"has threads after the reply that names the dataset ({', '.join(later)}); left open")
-    names = tag_names(conv)
-    if names is None:
-        raise t.TicketError("its tags cannot be read; left open")
-    has_tag = tag.casefold() in names
-    if has_tag:
-        if status == "closed":
-            print("already")
-            sys.exit(0)
-        # Tagged before, open again: the uploader wrote back after ingestion (or an earlier
-        # close failed). Someone has to read it: never close it again automatically.
-        raise t.TicketError(f"already has the tag '{tag}' but is {status} again (uploader replied?); "
-                            "not closed again, check it by hand")
     before = snapshot(conv)
     again = read()
     if snapshot(again) != before or tag_names(again) != names:
         raise t.TicketError("changed while it was being checked; left open")
-    t.add_tags(s, cid, [tag], keep_existing=True)
+    # Replace the tag list with the one read and checked above plus the tag (no second,
+    # unchecked read of the tags, which could drop existing ones)
+    t._request(s, "PUT", f"/api/conversations/{cid}/tags", {"tags": tag_list(again) + [tag]})
     # Read it once more right before closing: anything new (a reply, a note, a status change)
     # leaves it open. It then has the tag while open and is held for a person on the next run.
     last = read()
