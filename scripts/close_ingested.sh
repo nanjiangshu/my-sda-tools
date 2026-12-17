@@ -28,10 +28,12 @@ usage() {
     echo "  --dry-run  Only check and report; the tickets are not changed."
     echo "  -o OUTDIR  Output directory of the completeness check (default: check_complete)."
     echo ""
-    echo "  For every dataset that is COMPLETE (by ${CHECK_SCRIPT##*/}) AND whose job"
-    echo "  in ${NAMESPACE} is Complete, the tag '${INGESTED_TAG}' is added to the conversation and"
-    echo "  the conversation is closed. A conversation that is already closed with the tag is"
-    echo "  left alone."
+    echo "  A dataset is ingested when it is COMPLETE (by ${CHECK_SCRIPT##*/}) AND its"
+    echo "  job in ${NAMESPACE} is Complete. When every dataset listed for a conversation is"
+    echo "  ingested, the tag '${INGESTED_TAG}' is added to the conversation and it is closed,"
+    echo "  without a reply (the uploader gets no email). A conversation that is already closed"
+    echo "  with the tag is left alone; one outside TICKET_MAILBOX_ID (default 2) is not changed."
+    echo "  OUTDIR/summary.tsv is replaced on every run."
     echo ""
     echo "  Environment: CHECK_SCRIPT (default ${CHECK_SCRIPT}),"
     echo "  BATCH_SUBMIT_DIR, the sda-bpctl folder with send_email_through_bptickets.py (default"
@@ -44,6 +46,7 @@ usage() {
 }
 
 DRY_RUN=0
+API_KEY=""
 OUTDIR="check_complete"
 LIST_FILE=""
 while [[ $# -gt 0 ]]; do
@@ -64,11 +67,15 @@ done
 # Prerequisites
 # ------------------------------------------------------------------------------
 missing=()
-for cmd in kubectl python3 awk; do
+for cmd in kubectl awk; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
 [[ -f "$CHECK_SCRIPT" ]] || missing+=("$CHECK_SCRIPT")
-[[ -f "$SEND_EMAIL_SCRIPT" ]] || missing+=("$SEND_EMAIL_SCRIPT")
+# Only a run that updates tickets needs python3 and the ticket helper
+if [[ $DRY_RUN -eq 0 ]]; then
+    command -v python3 >/dev/null 2>&1 || missing+=("python3")
+    [[ -f "$SEND_EMAIL_SCRIPT" ]] || missing+=("$SEND_EMAIL_SCRIPT")
+fi
 if [[ ${#missing[@]} -gt 0 ]]; then
     echo "[-] Error: missing: ${missing[*]}" >&2
     exit 1
@@ -86,12 +93,14 @@ if [[ $DRY_RUN -eq 0 ]]; then
         exit 1
     fi
     export TICKET_MAILBOX_ID="${TICKET_MAILBOX_ID:-2}"
-    if [[ -z "${TICKET_API_KEY:-${TICKET_PASSWORD:-}}" ]]; then
+    # The key is given only to the python3 call that updates the tickets, not exported to
+    # the completeness check or kubectl
+    API_KEY="${TICKET_API_KEY:-${TICKET_PASSWORD:-}}"
+    if [[ -z "$API_KEY" ]]; then
+        command -v vault >/dev/null 2>&1 || { echo "[-] Error: TICKET_API_KEY is not set and vault is not installed." >&2; exit 1; }
         export VAULT_ADDR="${VAULT_ADDR:-https://vault.nbis.se}"
         echo "[+] TICKET_API_KEY is not set, reading it from vault..."
-        if TICKET_API_KEY=$(vault kv get -field=apikey bp-secrets/bp-tickets) && [[ -n "$TICKET_API_KEY" ]]; then
-            export TICKET_API_KEY
-        else
+        if ! API_KEY=$(vault kv get -field=apikey bp-secrets/bp-tickets) || [[ -z "$API_KEY" ]]; then
             echo "[-] Error: could not read TICKET_API_KEY from vault (bp-secrets/bp-tickets)." >&2
             exit 1
         fi
@@ -119,6 +128,12 @@ while IFS='|' read -r folder conv _ || [[ -n "${folder:-}" ]]; do
     folder=$(trim "${folder:-}"); folder="${folder%$'\r'}"
     conv=$(trim "${conv:-}"); conv="${conv%$'\r'}"
     if [[ -z "$folder" || "$folder" == \#* ]]; then folder=""; continue; fi
+    # The folder name becomes a kubectl argument: allow only plain names
+    if [[ ! "$folder" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        echo "[-] Line ${line_no}: DATASET_FOLDER '${folder}' is not a valid folder name. Skipping." >&2
+        BAD+=("${folder} (line ${line_no}: invalid DATASET_FOLDER)")
+        folder=""; continue
+    fi
     if [[ ! "$conv" =~ ^[0-9]+$ ]]; then
         echo "[-] Line ${line_no}: CONVERSATION_ID '${conv}' for '${folder}' is missing or not a number. Skipping." >&2
         BAD+=("${folder} (line ${line_no}: missing or invalid CONVERSATION_ID)")
@@ -143,27 +158,36 @@ echo "==========================================================================
 check_list=$(mktemp "${TMPDIR:-/tmp}/close_ingested.XXXXXX") || exit 1
 trap 'rm -f "$check_list"' EXIT
 printf '%s\n' "${FOLDERS[@]}" > "$check_list"
-# Exit code 1 only means some dataset is not complete: read the verdicts from the summary
-bash "$CHECK_SCRIPT" -o "$OUTDIR" -l "$check_list" < /dev/null
 SUMMARY="$OUTDIR/summary.tsv"
-if [[ ! -s "$SUMMARY" ]]; then
-    echo "[-] Error: the completeness check wrote no ${SUMMARY}. No ticket was changed." >&2
+# Never read a summary left over from an earlier run: the check can stop before writing one
+rm -f "$SUMMARY"
+# Exit code 1 means some dataset is not complete (or an error): the verdicts are in the summary
+check_rc=0
+bash "$CHECK_SCRIPT" -o "$OUTDIR" -l "$check_list" < /dev/null || check_rc=$?
+if [[ $check_rc -gt 1 || ! -s "$SUMMARY" ]]; then
+    echo "[-] Error: the completeness check failed (exit code ${check_rc}) or wrote no ${SUMMARY}. No ticket was changed." >&2
+    exit 1
+fi
+# The columns are found by their header names, so a new column in the check does not shift them
+if ! awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "input") ic = i; if ($i == "verdict") vc = i }; exit !(ic && vc) }' "$SUMMARY"; then
+    echo "[-] Error: ${SUMMARY} has no 'input' or 'verdict' column. No ticket was changed." >&2
     exit 1
 fi
 
 # Verdict of one input: COMPLETE only if it has rows and all of them are COMPLETE
 # (a folder mapped to several accessions has one row per accession)
 completeness_of() {
-    awk -F'\t' -v inp="$1" '
-        NR > 1 && $1 == inp { n++; if ($13 != "COMPLETE") { bad = 1; v = $13 ($14 != "" ? ": " $14 : "") } }
+    INP="$1" awk -F'\t' '
+        NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "input") ic = i; if ($i == "verdict") vc = i; if ($i == "note") nc = i }; next }
+        $ic == ENVIRON["INP"] { n++; if ($vc != "COMPLETE") { bad = 1; v = $vc ((nc && $nc != "") ? ": " $nc : "") } }
         END { if (n == 0) print "NOT_CHECKED"; else if (bad) print v; else print "COMPLETE" }' "$SUMMARY"
 }
 
 # State of the ingestion job: COMPLETED, FAILED, RUNNING or NOT_FOUND
 job_state() {
     local job="$1" out
-    if ! out=$(kubectl -n "$NAMESPACE" get job "$job" --request-timeout=20s \
-            -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}' 2>&1); then
+    if ! out=$(kubectl -n "$NAMESPACE" get job --request-timeout=20s \
+            -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}' -- "$job" 2>&1); then
         if grep -q 'NotFound' <<< "$out"; then echo "NOT_FOUND"; else echo "ERROR"; fi
         return
     fi
@@ -174,10 +198,11 @@ job_state() {
 }
 
 # Add the tag to a conversation (keeping its tags) and close it.
-# Prints "closed" or "already"; exits non-zero on error.
+# Prints "closed" or "already"; exits non-zero on error. The conversation must be in the
+# mailbox TICKET_MAILBOX_ID, so a wrong id in the list cannot close a ticket of another mailbox.
 close_conversation() {
-    python3 - "$BATCH_SUBMIT_DIR" "$1" "$INGESTED_TAG" <<'PY'
-import json, sys
+    TICKET_API_KEY="$API_KEY" python3 -I - "$BATCH_SUBMIT_DIR" "$1" "$INGESTED_TAG" <<'PY'
+import json, os, sys
 sys.path.insert(0, sys.argv[1])
 import send_email_through_bptickets as t
 
@@ -186,15 +211,18 @@ s = t.get_settings(require_send=True)
 try:
     _, raw = t._request(s, "GET", f"/api/conversations/{cid}?embed=tags")
     conv = json.loads(raw)
+    mailbox = conv.get("mailboxId")
+    if mailbox is not None and str(mailbox) != s["mailbox_id"]:
+        raise t.TicketError(f"is in mailbox {mailbox}, not {s['mailbox_id']} (TICKET_MAILBOX_ID); not changed")
     tags = conv.get("tags") or (conv.get("_embedded") or {}).get("tags") or []
-    names = [x.get("name", "") if isinstance(x, dict) else str(x) for x in tags]
-    if conv.get("status") == "closed" and tag in names:
+    names = {(x.get("name", "") if isinstance(x, dict) else str(x)).casefold() for x in tags}
+    has_tag = tag.casefold() in names
+    if conv.get("status") == "closed" and has_tag:
         print("already")
         sys.exit(0)
-    if tag not in names:
+    if not has_tag:
         t.add_tags(s, cid, [tag], keep_existing=True)
-    uid = int(s["user_id"])
-    t._request(s, "PUT", f"/api/conversations/{cid}", {"status": "closed", "byUser": uid})
+    t._request(s, "PUT", f"/api/conversations/{cid}", {"status": "closed", "byUser": int(s["user_id"])})
     print("closed")
 except (t.TicketError, ValueError) as e:
     print(f"conversation #{cid}: {e}", file=sys.stderr)
@@ -203,13 +231,15 @@ PY
 }
 
 # ------------------------------------------------------------------------------
-# 2. Job status and 3. close the conversation
+# 2. Job status of every dataset
 # ------------------------------------------------------------------------------
 CLOSED=()
 ALREADY=()
 READY=()
 NOT_DONE=()
+HELD=()
 TICKET_FAILED=()
+INGESTED_OK=()
 
 for i in "${!FOLDERS[@]}"; do
     folder="${FOLDERS[$i]}"
@@ -219,26 +249,53 @@ for i in "${!FOLDERS[@]}"; do
     completeness=$(completeness_of "$folder")
     jstate=$(job_state "$job")
     echo "== ${folder} (conversation #${conv}): check=${completeness}, job ${job}=${jstate}"
-
-    if [[ "$completeness" != "COMPLETE" || "$jstate" != "COMPLETED" ]]; then
+    if [[ "$completeness" == "COMPLETE" && "$jstate" == "COMPLETED" ]]; then
+        INGESTED_OK[i]=1
+    else
+        INGESTED_OK[i]=0
         NOT_DONE+=("${folder} (conversation #${conv}): check=${completeness}, job=${jstate}")
+    fi
+done
+
+# ------------------------------------------------------------------------------
+# 3. Close each conversation once ALL its datasets are ingested
+#    (several datasets of one uploader can share a conversation)
+# ------------------------------------------------------------------------------
+seen=" "
+for i in "${!FOLDERS[@]}"; do
+    conv="${CONVS[$i]}"
+    [[ "$seen" == *" $conv "* ]] && continue
+    seen+="$conv "
+    folders=()
+    pending=()
+    for j in "${!FOLDERS[@]}"; do
+        [[ "${CONVS[$j]}" == "$conv" ]] || continue
+        folders+=("${FOLDERS[$j]}")
+        [[ "${INGESTED_OK[j]}" -eq 1 ]] || pending+=("${FOLDERS[$j]}")
+    done
+    label="$(echo "${folders[@]}" | tr ' ' ',') (conversation #${conv})"
+    if [[ ${#pending[@]} -gt 0 ]]; then
+        # Only report the conversation as held if some of its datasets are done
+        if [[ ${#pending[@]} -lt ${#folders[@]} ]]; then
+            HELD+=("${label}: waiting for $(echo "${pending[@]}" | tr ' ' ',')")
+        fi
         continue
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
-        READY+=("${folder} (conversation #${conv})")
+        READY+=("$label")
         continue
     fi
     if result=$(close_conversation "$conv" < /dev/null); then
         if [[ "$result" == "already" ]]; then
             echo "   conversation #${conv} was already closed with the tag '${INGESTED_TAG}'."
-            ALREADY+=("${folder} (conversation #${conv})")
+            ALREADY+=("$label")
         else
             echo "   conversation #${conv}: tag '${INGESTED_TAG}' added, closed."
-            CLOSED+=("${folder} (conversation #${conv})")
+            CLOSED+=("$label")
         fi
     else
-        echo "[-] ${folder}: updating conversation #${conv} FAILED." >&2
-        TICKET_FAILED+=("${folder} (conversation #${conv})")
+        echo "[-] updating conversation #${conv} FAILED." >&2
+        TICKET_FAILED+=("$label")
     fi
 done
 
@@ -265,6 +322,7 @@ else
     print_list "Ingested, but updating the conversation FAILED" "-" ${TICKET_FAILED[@]+"${TICKET_FAILED[@]}"}
 fi
 print_list "Not (yet) ingested" "-" ${NOT_DONE[@]+"${NOT_DONE[@]}"}
+print_list "Conversation left open: another dataset of it is not ingested yet" "-" ${HELD[@]+"${HELD[@]}"}
 print_list "Invalid lines" "-" ${BAD[@]+"${BAD[@]}"}
 
 if [[ ${#NOT_DONE[@]} -gt 0 || ${#TICKET_FAILED[@]} -gt 0 || ${#BAD[@]} -gt 0 ]]; then
